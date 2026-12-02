@@ -2533,7 +2533,7 @@ static void RenderMenuBody(Config* config, float menuResScale, bool embeddedInPu
             editingPasses = ImGui::IsItemActive();
             if (ImGui::IsItemDeactivatedAfterEdit())
                 config->DlssNrPasses = uint32_t(passes);
-            neuralSlider("Lightning Strength", config->AmdNeuralLightingStrength, 0, 1);
+            neuralSlider("Lighting Strength", config->AmdNeuralLightingStrength, 0, 1);
             neuralSlider("AMD structure", config->DlssNrLocalStructure, 0, 2);
             neuralSlider("AMD character structure", config->DlssNrSkinStructure, 0, 2);
             ImGui::BeginDisabled(finalImage);
@@ -2644,25 +2644,10 @@ static void RenderMenuBody(Config* config, float menuResScale, bool embeddedInPu
                     config->AmdLookFlatAreaProtection = 0.0f;
                     config->AmdLookInspect = 0u;
                     config->AmdLookTone = 0.0f;
-                    config->AmdLookExposureEV = 1.0f;
+                    config->AmdLookExposureEV = 0.0f;
                     config->AmdLookContrast = 1.0f;
                     config->AmdLookSaturation = 1.0f;
                     config->AmdLookHighlightCompression = 0.0f;
-                    config->DlssNrPasses = 1u;
-                    config->DlssNrLocalStructure = 1.0f;
-                    config->DlssNrSkinStructure = 1.0f;
-                    config->DlssNrApplyAfterRR = false; // before Super Resolution
-                    config->AmdNrScale = 1.0f;
-                    config->AmdDynamicScale = false;
-                    config->AmdDynamicTargetFps = 60;
-                    config->AmdNeuralLighting = true;
-                    config->AmdEncoding = 1;
-                    config->AmdEffectStrength = 1.0f;
-                    config->AmdToneLift = 0.0f;
-                    config->AmdUseGameExposure = true;
-                    config->AmdStyle = 0;
-                    config->AmdNeuralLightingStrength = .5f;
-                    DlssNr::AmdBridge::InvalidateHistory();
                 }
                 ImGui::TreePop();
             }
