@@ -408,7 +408,7 @@ bool EnsureSubmissionHook(ID3D12CommandQueue* q)
     device->Release();
     return ready;
 }
-AmdPreSr::Settings SettingsFromConfig(const Config& cfg, float modelScale)
+AmdPreSr::Settings SettingsFromConfig(const Config& cfg, float modelScale, bool afterUpscale)
 {
     AmdPreSr::Settings s {};
     s.rtgi.enabled = cfg.AmdRtgiEnabled.value_or_default();
@@ -471,9 +471,10 @@ AmdPreSr::Settings SettingsFromConfig(const Config& cfg, float modelScale)
     s.skin = cfg.DlssNrSkinStructure.value_or_default();
     if (s.skin < 0)
         s.skin = s.structure;
-    // One Effect strength on danielblnc: with the RenoDX composition the runtime keeps its default and the strength is
-    // the composition's intensity, which moves without restarting the model's history.
-    s.strength = cfg.DlssNrRenoComposition.value_or_default()
+    // One Effect strength on danielblnc: with the RenoDX composition (Pre-SR only) the runtime keeps its default and
+    // the strength is the composition's intensity. In After-RR, RenoDX composition is skipped, so pass AmdEffectStrength
+    // directly to the runtime instead of locking strength to 1.0.
+    s.strength = (cfg.DlssNrRenoComposition.value_or_default() && !afterUpscale)
                      ? 1.f
                      : std::clamp(cfg.AmdEffectStrength.value_or_default(), 0.f, 2.f);
     s.fast = cfg.AmdQuality.value_or_default() == 0;
@@ -1268,7 +1269,7 @@ static bool Run(ID3D12GraphicsCommandList* cmd, NVSDK_NGX_Parameter* params, ID3
         f.depthState = static_cast<D3D12_RESOURCE_STATES>(cfg.DepthResourceBarrier.value());
     if (cfg.ExposureResourceBarrier.has_value())
         f.exposureState = static_cast<D3D12_RESOURCE_STATES>(cfg.ExposureResourceBarrier.value());
-    auto s = SettingsFromConfig(cfg, sessionScale);
+    auto s = SettingsFromConfig(cfg, sessionScale, afterUpscale);
     s.fixedSeed = cfg.AmdFixedSeed.value_or_default();
     // Evaluate cut: Split proxy + SetBetween(EnqueueHip). Live only when SubmissionHooksWanted() (NrBackend=lmxxf
     // or mochizuki).

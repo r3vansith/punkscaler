@@ -246,7 +246,14 @@ struct SensorWorker
             {
                 int count = 0;
                 if (numFn(adlCtx, &count) == 0 && count > 0)
+                {
                     adlAdapterIndex = 0;
+                }
+                else
+                {
+                    adlDestroy(adlCtx);
+                    adlCtx = nullptr;
+                }
             }
         }
 

@@ -10,7 +10,7 @@ struct Settings;
 }
 namespace DlssNr::AmdBridge
 {
-AmdPreSr::Settings SettingsFromConfig(const Config& cfg, float modelScale);
+AmdPreSr::Settings SettingsFromConfig(const Config& cfg, float modelScale, bool afterUpscale = false);
 bool HasFiles();
 // NeuralHub 0.8.0 serves DLSS Frame Generation: its host module sits in dlssnr_amd_host\ beside this DLL and an
 // nvngx_dlssg.dll beside the host or the game. Only files and the INI are checked, so it answers before the host loads

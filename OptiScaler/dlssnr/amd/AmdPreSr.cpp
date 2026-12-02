@@ -3077,7 +3077,7 @@ ID3D12Resource* Backend::Record(ID3D12GraphicsCommandList* cmd, const Frame& inc
                   bounded(look.antiHalo, 0, 1, .901f),
                   bounded(look.flatAreaProtection, 0, 1, 0),
                   lookOn ? bounded(look.tone, 0, 1, 0) : 0.f,
-                  bounded(look.exposureEV, -3, 3, 1),
+                  bounded(look.exposureEV, -3, 3, 0),
                   bounded(look.contrast, .5f, 1.5f, 1),
                   bounded(look.saturation, 0, 2, 1),
                   bounded(look.highlightCompression, 0, 1, 0),

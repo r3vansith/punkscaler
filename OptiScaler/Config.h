@@ -610,7 +610,7 @@ class Config
     CustomOptional<float> AmdLookFlatAreaProtection { 0.0f };
     CustomOptional<uint32_t> AmdLookInspect { 0 };
     CustomOptional<float> AmdLookTone { 0.0f };
-    CustomOptional<float> AmdLookExposureEV { 1.0f };
+    CustomOptional<float> AmdLookExposureEV { 0.0f };
     CustomOptional<float> AmdLookContrast { 1.0f };
     CustomOptional<float> AmdLookSaturation { 1.0f };
     CustomOptional<float> AmdLookHighlightCompression { 0.0f };

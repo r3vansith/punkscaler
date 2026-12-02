@@ -84,8 +84,16 @@ struct DiskAvailabilityCache
     std::array<bool, 4> srVariants { true, false, false, false }; // default, community-4.1.1b, helixsr, wronggpu
     bool openFgDll = false;
     std::array<bool, 4> nrRuntimes { false, false, false, true }; // lmxxf, mochizuki, daniel, off
+    bool neuralHubFgOnDisk = false;
+    bool neuralHubGpuOk = false;
+    bool neuralHubSupportsDmfg = false;
+    bool neuralHubSupportsNativeD3d12Nr = false;
+    std::string neuralHubBuildVer;
+    bool openSrUsable = false;
+    std::string openSrReason;
 };
 DiskAvailabilityCache g_diskCache {};
+std::unordered_map<ImGuiID, float> g_nrPendingSliders;
 
 void RefreshDiskAvailabilityCache()
 {
@@ -112,6 +120,28 @@ void RefreshDiskAvailabilityCache()
                                                     L"dlssnr_amd_pass1.dll" };
     for (int i = 0; i < 3; ++i)
         g_diskCache.nrRuntimes[i] = std::filesystem::exists(dllDir / kNrFiles[i], ec);
+
+    // Cache NeuralHub & OpenSR probes so render loop performs zero filesystem syscalls per frame
+    g_diskCache.neuralHubFgOnDisk = DlssNr::AmdBridge::NeuralHubFgFilesOnDisk();
+    g_diskCache.neuralHubGpuOk = DlssNr::AmdBridge::HostD3d12Supported();
+    g_diskCache.neuralHubSupportsDmfg = DlssNr::AmdBridge::NeuralHubSupportsDmfg();
+    g_diskCache.neuralHubSupportsNativeD3d12Nr = DlssNr::AmdBridge::NeuralHubSupportsNativeD3d12Nr();
+    if (const char* v = DlssNr::AmdBridge::NeuralHubBuildVersion(); v != nullptr && v[0] != '\0')
+        g_diskCache.neuralHubBuildVer = v;
+
+    const auto primaryGpu = IdentifyGpu::getPrimaryGpu();
+    if (primaryGpu.vendorId == VendorId::Nvidia)
+    {
+        g_diskCache.openSrUsable = false;
+        g_diskCache.openSrReason = "No disponible en GPU NVIDIA (usa DLSS nativo)";
+    }
+    else
+    {
+        if (!OpenSr::Checked())
+            OpenSr::Usable(primaryGpu.luid);
+        g_diskCache.openSrReason = OpenSr::Reason();
+        g_diskCache.openSrUsable = g_diskCache.openSrReason.empty();
+    }
 }
 
 // Pending selectors (require explicit "Aplicar" to avoid accidental mid-browse context recreates)
@@ -821,6 +851,7 @@ void RenderHeader(const PunkHud::TelemetryFrame& tel, bool* isVisible)
         g_restartPending = false;
         g_pendingUpscalerIdx = -1;
         g_pendingRrEngineIdx = -1;
+        g_nrPendingSliders.clear();
         PunkWidgets::ShowToast("Cambios revertidos desde OptiScaler.ini");
     }
     if (!g_dirty)
@@ -1064,16 +1095,24 @@ void RenderTabResumen(const PunkHud::TelemetryFrame& tel)
         }
         else
         {
-            static constexpr PunkWidgets::RichComboItem kDockUpItems[] = {
+            if (!g_diskCache.scanned)
+                RefreshDiskAvailabilityCache();
+            const bool openSrAvail = g_diskCache.openSrUsable || cfg->OpenSrEnabled.value_or_default() ||
+                                     (state.currentFeature != nullptr &&
+                                      state.currentFeature->GetUpscalerType() == Upscaler::OpenSr);
+            const char* openSrTip = (!openSrAvail && !g_diskCache.openSrReason.empty())
+                                        ? g_diskCache.openSrReason.c_str()
+                                        : "Ejecuta los pesos reales de nvngx_dlss.dll en AMD RDNA 4.";
+            const std::array<PunkWidgets::RichComboItem, 6> dockUpItems = {{
                 { "FSR 4 / 3.1 (FFX)", nullptr, "AMD FidelityFX Super Resolution 4 (FP8 en RDNA 4) o FSR 3.1.", true },
                 { "XeSS", nullptr, "Intel Xe Super Sampling 2.0.", true },
                 { "FSR 2.2", nullptr, "AMD FSR 2.2.1 temporal clásico.", true },
                 { "FSR 2.1.2", nullptr, "AMD FSR 2.1.2 legado.", true },
                 { "DLSS", nullptr, "Passthrough directo a nvngx_dlss.dll / NeuralHub 0.9.0.", true },
-                { "OpenSR (DLSS AMD)", nullptr, "Ejecuta los pesos reales de nvngx_dlss.dll en AMD RDNA 4.", true },
-            };
+                { "OpenSR (DLSS AMD)", openSrAvail ? nullptr : "No disp.", openSrTip, openSrAvail },
+            }};
             const float cmbW = (std::max)(90.0f, ImGui::GetContentRegionAvail().x - 64.0f);
-            PunkWidgets::RichComboInline("##DockUp", &g_pendingUpscalerIdx, kDockUpItems, 6, cmbW, false,
+            PunkWidgets::RichComboInline("##DockUp", &g_pendingUpscalerIdx, dockUpItems.data(), 6, cmbW, false,
                                          "Selecciona el escalador DX12 y pulsa Aplicar para recrear el contexto.",
                                          false);
             ImGui::SameLine(0.0f, 4.0f);
@@ -1492,25 +1531,10 @@ void RenderTabEscalado(const PunkHud::TelemetryFrame& tel)
 
     auto renderSrSelectorAndEngineSettings = [&]()
     {
-        bool openSrOk = false;
-        std::string openSrReason;
-        if (gpu.vendorId == VendorId::Nvidia)
-        {
-            openSrOk = false;
-            openSrReason = "No disponible en GPU NVIDIA (usa DLSS nativo)";
-        }
-        else
-        {
-            if (!OpenSr::Checked())
-                OpenSr::Usable(gpu.luid);
-            openSrReason = OpenSr::Reason();
-            openSrOk = openSrReason.empty();
-        }
-        if (curUp == Upscaler::OpenSr ||
-            (state.currentFeature != nullptr && state.currentFeature->GetUpscalerType() == Upscaler::OpenSr))
-        {
-            openSrOk = true;
-        }
+        const bool openSrOk = g_diskCache.openSrUsable || (curUp == Upscaler::OpenSr) ||
+                              (state.currentFeature != nullptr &&
+                               state.currentFeature->GetUpscalerType() == Upscaler::OpenSr);
+        const std::string& openSrReason = g_diskCache.openSrReason;
 
         {
             std::array<PunkWidgets::RichComboItem, 6> upItems {};
@@ -1520,14 +1544,16 @@ void RenderTabEscalado(const PunkHud::TelemetryFrame& tel)
                 if (kUpVals[i] == curUp)
                     curUpIdx = i;
                 const bool isOpenSr = (kUpVals[i] == Upscaler::OpenSr);
-                const bool itemEnabled = !isOpenSr || tel.rrActive || openSrOk;
+                const bool itemEnabled = !isOpenSr || openSrOk;
                 const char* sub = (isOpenSr && !itemEnabled) ? "No disp." : kUpSubs[i];
                 const char* tip = (isOpenSr && !itemEnabled && !openSrReason.empty()) ? openSrReason.c_str() : kUpTips[i];
                 upItems[i] = { kUpNames[i], sub, tip, itemEnabled };
             }
-            if (PunkWidgets::RichComboRow("Escalador DX12", &curUpIdx, upItems.data(), 6, 250.0f, tel.rrActive,
+            if (PunkWidgets::RichComboRow(tel.rrActive ? "Escalador DX12 (respaldo)" : "Escalador DX12", &curUpIdx,
+                                          upItems.data(), 6, 250.0f, false,
                                           tel.rrActive
-                                              ? "Escalador de respaldo guardado para cuando apagues Ray Reconstruction."
+                                              ? "Escalador de respaldo que se usará cuando apagues Ray Reconstruction. "
+                                                "No interrumpe OpenRR mientras RR siga activo."
                                               : "Tecnología de superresolución activa en DirectX 12. Cambia al seleccionar.",
                                           false, true))
             {
@@ -1535,10 +1561,17 @@ void RenderTabEscalado(const PunkHud::TelemetryFrame& tel)
                 const Upscaler picked = kUpVals[curUpIdx];
                 cfg->Dx12Upscaler = picked;
                 cfg->OpenSrEnabled = (picked == Upscaler::OpenSr);
-                state.newBackend = picked;
-                MarkAllBackendsChanged();
+                if (!tel.rrActive)
+                {
+                    state.newBackend = picked;
+                    MarkAllBackendsChanged();
+                    PunkWidgets::ShowToast(std::string("Escalador → ") + kUpNames[curUpIdx]);
+                }
+                else
+                {
+                    PunkWidgets::ShowToast(std::string("Escalador de respaldo → ") + kUpNames[curUpIdx]);
+                }
                 MarkDirty();
-                PunkWidgets::ShowToast(std::string("Escalador → ") + kUpNames[curUpIdx]);
             }
         }
 
@@ -1718,8 +1751,7 @@ void RenderTabEscalado(const PunkHud::TelemetryFrame& tel)
                 MarkDirty();
             }
         }
-        else if (curUp == Upscaler::DLSS && gpu.vendorId != VendorId::Nvidia &&
-                 DlssNr::AmdBridge::NeuralHubSupportsNativeD3d12Nr())
+        else if (curUp == Upscaler::DLSS && gpu.vendorId != VendorId::Nvidia && g_diskCache.neuralHubSupportsNativeD3d12Nr)
         {
             PunkWidgets::SectionHeader("Ajustes DLSS-SR (NeuralHub 0.9.0)");
             static constexpr const char* kSrModelLabels[] = { "Auto (K/M/L según modo)", "K (DLSS 4 Transformer)", "J",
@@ -1761,9 +1793,11 @@ void RenderTabEscalado(const PunkHud::TelemetryFrame& tel)
         ImGui::Spacing();
         if (ImGui::CollapsingHeader("Escalador de respaldo (cuando apagues Ray Recon)"))
         {
-            ImGui::BeginDisabled();
+            ImGui::PushStyleColor(ImGuiCol_Text, pal.textSec);
+            ImGui::TextWrapped("Puedes pre-configurar tu escalador de respaldo aquí sin interrumpir %s.",
+                               tel.rrLabel.c_str());
+            ImGui::PopStyleColor();
             renderSrSelectorAndEngineSettings();
-            ImGui::EndDisabled();
         }
     }
     else
@@ -2012,15 +2046,52 @@ void RenderTabFrameGen(const PunkHud::TelemetryFrame& tel, double nowMs)
     ImGui::PopStyleColor();
 
     const auto primaryGpuFg = IdentifyGpu::getPrimaryGpu();
+    auto isCustomInstalledFg = [&](const char* name) -> bool
+    {
+        for (const auto& p : g_customFgPlugins)
+            if (_stricmp(p.name.c_str(), name) == 0)
+                return true;
+        return false;
+    };
     auto applyFgPreset = [&](FGInput in, FGOutput out, FGNvngxReplacement nvx, const char* customName, const char* toast)
     {
+        if (in == FGInput::NvngxFG)
+        {
+            if (nvx == FGNvngxReplacement::Custom && !isCustomInstalledFg(customName))
+            {
+                PunkWidgets::ShowToast(std::string("No instalado en OptiScaler\\custom\\") + customName + "\\", true);
+                return;
+            }
+            if (nvx == FGNvngxReplacement::OpenFG && !g_diskCache.openFgDll)
+            {
+                PunkWidgets::ShowToast("Falta OpenFgRuntime.dll junto a dxgi.dll", true);
+                return;
+            }
+            if (nvx == FGNvngxReplacement::None && primaryGpuFg.vendorId != VendorId::Nvidia &&
+                (!g_diskCache.neuralHubFgOnDisk || !g_diskCache.neuralHubGpuOk))
+            {
+                PunkWidgets::ShowToast("NeuralHub DLSS-FG no disponible en esta GPU/instalación", true);
+                return;
+            }
+            if (nvx == FGNvngxReplacement::Arturs && !state.artursFgFileAvailable)
+            {
+                PunkWidgets::ShowToast("Falta dlss-enabler-headless.dll en OptiScaler\\", true);
+                return;
+            }
+        }
+        else if (out == FGOutput::OpenFG && !g_diskCache.openFgDll)
+        {
+            PunkWidgets::ShowToast("Falta OpenFgRuntime.dll junto a dxgi.dll", true);
+            return;
+        }
+
         cfg->ForceXeLL = false;
         cfg->FGInput = in;
         cfg->FGOutput = (in == FGInput::NvngxFG) ? FGOutput::NoFG : out;
         cfg->FGNvngxReplacement = nvx;
         cfg->FGNvngxCustomName = customName;
         if (in == FGInput::NvngxFG && nvx == FGNvngxReplacement::None && primaryGpuFg.vendorId != VendorId::Nvidia &&
-            DlssNr::AmdBridge::NeuralHubFgFilesOnDisk())
+            g_diskCache.neuralHubFgOnDisk)
         {
             cfg->HostComputeBackend = "D3D12";
         }
@@ -2320,8 +2391,6 @@ void RenderTabFrameGen(const PunkHud::TelemetryFrame& tel, double nowMs)
 
     // --- 2. Salida FG (FGOutput: motor generador, omitido en NvngxFG) ---
     const bool usesNvngxInput = (cfg->FGInput.value_or_default() == FGInput::NvngxFG);
-    if (usesNvngxInput)
-        cfg->FGOutput = FGOutput::NoFG;
 
     if (!usesNvngxInput)
     {
@@ -2403,8 +2472,8 @@ void RenderTabFrameGen(const PunkHud::TelemetryFrame& tel, double nowMs)
         };
 
         const auto primaryGpu = IdentifyGpu::getPrimaryGpu();
-        const bool neuralHubOnDisk = DlssNr::AmdBridge::NeuralHubFgFilesOnDisk();
-        const bool neuralHubGpuOk = DlssNr::AmdBridge::HostD3d12Supported();
+        const bool neuralHubOnDisk = g_diskCache.neuralHubFgOnDisk;
+        const bool neuralHubGpuOk = g_diskCache.neuralHubGpuOk;
         const bool canUseRealDlssg =
             (primaryGpu.vendorId == VendorId::Nvidia) || (neuralHubOnDisk && neuralHubGpuOk);
         const bool isVulkanSwap = (state.swapchainApi == API::Vulkan);
@@ -2452,9 +2521,8 @@ void RenderTabFrameGen(const PunkHud::TelemetryFrame& tel, double nowMs)
             isVulkanSwap ? "No soportado vía NVNGX en Vulkan (usa Salida FG: OpenFG)"
                          : "No instalado: falta OpenFgRuntime.dll junto a dxgi.dll"
         });
-        const char* nhVer = DlssNr::AmdBridge::NeuralHubBuildVersion();
-        const bool nhIs090 = DlssNr::AmdBridge::NeuralHubSupportsDmfg();
-        const std::string nhVerStr = nhVer ? std::string(nhVer) : std::string("0.9.0");
+        const bool nhIs090 = g_diskCache.neuralHubSupportsDmfg;
+        const std::string nhVerStr = !g_diskCache.neuralHubBuildVer.empty() ? g_diskCache.neuralHubBuildVer : std::string("0.9.0");
         nvxEntries.push_back({
             primaryGpu.vendorId == VendorId::Nvidia ? "DLSS-G Real" : ("DLSS-G Real / NeuralHub " + nhVerStr),
             primaryGpu.vendorId == VendorId::Nvidia ? "Nativo" : (nhIs090 ? "Hasta 6× · DMFG" : "Hasta 4×"),
@@ -3099,7 +3167,12 @@ void RenderTabFrameGen(const PunkHud::TelemetryFrame& tel, double nowMs)
         }
         PunkWidgets::PushDimIfCleanView();
 
-        if (!usesNvngxInput || g_showLegacyFg)
+        const FGOutput cfgOutAdv = usesNvngxInput ? FGOutput::NoFG : cfg->FGOutput.value_or_default();
+        const bool showFsrFgAdv = (cfgOutAdv == FGOutput::FSRFG || cfgIn == FGInput::FSRFG || g_showLegacyFg);
+        const bool showXeFgAdv = (cfgOutAdv == FGOutput::XeFG || cfgIn == FGInput::XeFG || g_showLegacyFg);
+        const bool showOptiFgAdv = (cfgIn == FGInput::Upscaler || g_showLegacyFg);
+
+        if (showFsrFgAdv)
         {
             bool fgAsync = cfg->FGAsync.value_or_default();
             if (PunkWidgets::ToggleRow(
@@ -3109,18 +3182,27 @@ void RenderTabFrameGen(const PunkHud::TelemetryFrame& tel, double nowMs)
                 cfg->FGAsync = fgAsync;
                 MarkDirty(true);
             }
+        }
+        if (showOptiFgAdv)
+        {
             bool hudFix = cfg->FGHUDFix.value_or_default();
             if (PunkWidgets::ToggleRow("OptiFG HUDFix", &hudFix))
             {
                 cfg->FGHUDFix = hudFix;
                 MarkDirty();
             }
+        }
+        if (showXeFgAdv)
+        {
             bool xeUnlock = cfg->FGXeFGUnlockEnabled.value_or_default();
             if (PunkWidgets::ToggleRow("XeFGUnlock (2×–8× en libxess_fg)", &xeUnlock, false, nullptr, true))
             {
                 cfg->FGXeFGUnlockEnabled = xeUnlock;
                 MarkDirty(true);
             }
+        }
+        if (!usesNvngxInput || g_showLegacyFg)
+        {
             bool depthValidNow = cfg->FGDepthValidNow.value_or_default();
             if (PunkWidgets::ToggleRow("Depth as ValidNow", &depthValidNow))
             {
@@ -3784,9 +3866,9 @@ void RenderTabNeural(float /*menuResScale*/)
         PunkWidgets::ShowToast(nrToggle ? "Neural Rendering activado" : "Neural Rendering desactivado · Pulsa Guardar");
     }
 
-    const char* nhVer = DlssNr::AmdBridge::NeuralHubBuildVersion();
-    const bool nh090 = DlssNr::AmdBridge::NeuralHubSupportsNativeD3d12Nr();
-    const std::string danielLabel = nhVer ? (std::string("danielblnc ") + nhVer) : std::string("danielblnc 0.9.0");
+    const bool nh090 = g_diskCache.neuralHubSupportsNativeD3d12Nr;
+    const std::string danielLabel =
+        !g_diskCache.neuralHubBuildVer.empty() ? ("danielblnc " + g_diskCache.neuralHubBuildVer) : std::string("danielblnc 0.9.0");
     const std::string danielTip =
         nh090 ? "Runtime NeuralHub 0.9.0 (100% D3D12 en RX 9000): DLSS 5 NR (CC/HT, Fast/Reference) + convive con OpenRR y DLSS-FG."
               : "Runtime NeuralHub 0.8.0 (D3D12/HIP en RX 9000).";
@@ -3859,26 +3941,34 @@ void RenderTabNeural(float /*menuResScale*/)
         return;
     }
 
-    // Helper: slider con commit al soltar para parámetros que reconstruyen el modelo / reinician historial
+    // Helper: slider con commit al soltar para parámetros que reconstruyen el modelo / reinician historial.
+    // Usa g_nrPendingSliders (limpiado en Revertir / presets / al perder foco) para no dejar estado huérfano.
     auto deferredFloatRow = [&](const char* label, CustomOptional<float>& opt, float lo, float hi, float defVal,
                                 const char* fmt, const char* tip, float scaleMul = 1.0f) -> bool
     {
-        static std::unordered_map<ImGuiID, float> s_pending;
         const ImGuiID id = ImGui::GetID(label);
-        auto it = s_pending.find(id);
-        float val = (it != s_pending.end()) ? it->second : (opt.value_or_default() * scaleMul);
+        auto it = g_nrPendingSliders.find(id);
+        float val = (it != g_nrPendingSliders.end()) ? it->second : (opt.value_or_default() * scaleMul);
         const bool dragged = PunkWidgets::SliderFloatRow(label, &val, lo, hi, defVal, fmt, true, false, tip);
-        if (dragged)
-            s_pending[id] = val;
-        if (ImGui::IsItemDeactivatedAfterEdit() || (dragged && !ImGui::IsMouseDown(ImGuiMouseButton_Left)))
+        const bool active = ImGui::IsItemActive();
+        const bool deactivated = ImGui::IsItemDeactivatedAfterEdit();
+        if (active)
         {
-            auto c = s_pending.find(id);
-            const float committed = (c != s_pending.end()) ? c->second : val;
-            s_pending.erase(id);
+            if (dragged)
+                g_nrPendingSliders[id] = val;
+            return false;
+        }
+        const bool instantCommit = dragged && !active;
+        if (deactivated || instantCommit)
+        {
+            auto c = g_nrPendingSliders.find(id);
+            const float committed = (instantCommit || c == g_nrPendingSliders.end()) ? val : c->second;
+            g_nrPendingSliders.erase(id);
             opt = std::clamp(committed, lo, hi) / scaleMul;
             MarkDirty();
             return true;
         }
+        g_nrPendingSliders.erase(id);
         return false;
     };
 
@@ -3973,6 +4063,7 @@ void RenderTabNeural(float /*menuResScale*/)
             SameLineRight(CalcSegmentedWidth(kScalePresets, 3));
             if (PunkWidgets::Segmented("##NrScalePresets", &spIdx, kScalePresets, 3))
             {
+                g_nrPendingSliders.clear();
                 activeScaleOpt = kScaleVals[spIdx];
                 DlssNr::AmdBridge::InvalidateHistory();
                 MarkDirty();
@@ -4000,13 +4091,11 @@ void RenderTabNeural(float /*menuResScale*/)
         // --- Imagen y Estabilidad (controles reales que nrdx 0.9.0 lee en NrdxEvalDesc) ---
         PunkWidgets::SectionHeader("Imagen y estabilidad (danielblnc 0.9.0)");
 
-        PunkWidgets::PopDimIfCleanView();
         if (deferredFloatRow("Intensidad del efecto", cfg->AmdEffectStrength, 0.0f, 200.0f, 100.0f, "%.0f%%",
                              "Cuánto del resultado neuronal se aplica (100% = estándar). Commit al soltar.", 100.0f))
         {
             DlssNr::AmdBridge::InvalidateHistory();
         }
-        PunkWidgets::PushDimIfCleanView();
 
         {
             static constexpr const char* kStyles[] = { "Standard", "Natural", "Cinematic" };
@@ -4028,9 +4117,25 @@ void RenderTabNeural(float /*menuResScale*/)
                              "Detalle estructural de escena y materiales (ev.structure). Commit al soltar."))
             DlssNr::AmdBridge::InvalidateHistory();
 
-        if (deferredFloatRow("Estructura personajes", cfg->DlssNrSkinStructure, 0.0f, 2.0f, 1.00f, "%.2f",
-                             "Detalle estructural aplicado a piel y personajes (ev.skin). Commit al soltar."))
-            DlssNr::AmdBridge::InvalidateHistory();
+        // DlssNrSkinStructure: -1.0f (default) = sigue Estructura local; >= 0.0f = valor independiente
+        {
+            bool indepSkin = cfg->DlssNrSkinStructure.value_or_default() >= 0.0f;
+            if (PunkWidgets::ToggleRow("Estructura de personajes independiente", &indepSkin, false,
+                                       "Apagado (default -1): los personajes siguen Estructura local. Encendido: "
+                                       "controla el detalle de piel/personajes por separado."))
+            {
+                cfg->DlssNrSkinStructure = indepSkin ? cfg->DlssNrLocalStructure.value_or_default() : -1.0f;
+                g_nrPendingSliders.clear();
+                DlssNr::AmdBridge::InvalidateHistory();
+                MarkDirty();
+            }
+            if (indepSkin)
+            {
+                if (deferredFloatRow("Estructura personajes", cfg->DlssNrSkinStructure, 0.0f, 2.0f, 1.00f, "%.2f",
+                                     "Detalle estructural aplicado a piel y personajes (ev.skin). Commit al soltar."))
+                    DlssNr::AmdBridge::InvalidateHistory();
+            }
+        }
 
         {
             bool noTemporal = cfg->AmdEveryFrame.value_or_default();
@@ -4231,20 +4336,24 @@ void RenderTabNeural(float /*menuResScale*/)
         }
     }
     // ========================================================================
-    // BACKEND 2: Mochizuki 0.0.9-component (solo campos reales que lee la DLL)
+    // BACKEND 2: Mochizuki 0.0.9-component (controles base reales + espejados en LmxxfBackend.cpp:154-162)
     // ========================================================================
     else if (activeKind == DlssNr::Backend::Kind::Mochizuki)
     {
         PunkWidgets::SectionHeader("Mochizuki 0.0.9-component (ACO /MT)");
 
+        const auto curMzPl = cfg->MochizukiPlacement.value_or_default();
+        const bool mzIsBeforeSr =
+            (_stricmp(curMzPl.c_str(), "after") != 0 && _stricmp(curMzPl.c_str(), "present") != 0) &&
+            (DlssNr::Backend::MochizukiPlacementNow() == DlssNr::Backend::MochizukiPlace::BeforeSr);
+
         {
             static constexpr const char* kMzPlaces[] = { "Antes del escalador (Pre-SR)", "Después del escalador",
                                                          "En Present (imagen final)" };
             static constexpr const char* kMzKeys[] = { "before", "after", "present" };
-            const auto curPl = cfg->MochizukiPlacement.value_or_default();
-            int plIdx = (_stricmp(curPl.c_str(), "after") == 0)     ? 1
-                        : (_stricmp(curPl.c_str(), "present") == 0) ? 2
-                                                                    : 0;
+            int plIdx = (_stricmp(curMzPl.c_str(), "after") == 0)     ? 1
+                        : (_stricmp(curMzPl.c_str(), "present") == 0) ? 2
+                                                                      : 0;
             if (PunkWidgets::ComboRow("Punto de ejecución", &plIdx, kMzPlaces, 3, 240.0f, false,
                                       "Ubicación de Mochizuki en el pipeline D3D12. Requiere guardar y reiniciar.",
                                       true))
@@ -4254,23 +4363,76 @@ void RenderTabNeural(float /*menuResScale*/)
             }
         }
 
+        // 6 controles primarios espejados a los campos base de MochizukiNrControls (LmxxfBackend.cpp:157-162)
+        PunkWidgets::SectionHeader("Imagen y estilo (Mochizuki)");
+        {
+            float mzInt = cfg->MochizukiRenoIntensity.value_or_default();
+            if (PunkWidgets::SliderFloatRow("Intensidad del efecto", &mzInt, 0.0f, 2.0f, 1.0f, "%.2f", true, false,
+                                            "Peso del cambio neuronal aplicado por Mochizuki (c.intensity)."))
+            {
+                cfg->MochizukiRenoIntensity = mzInt;
+                MarkDirty();
+            }
+
+            static constexpr const char* kMzStyles[] = { "Standard", "Natural", "Cinematic" };
+            int mzStyle = std::clamp(static_cast<int>(cfg->MochizukiRenoStyle.value_or_default()), 0, 2);
+            if (PunkWidgets::ComboRow("Estilo", &mzStyle, kMzStyles, 3, 200.0f, false,
+                                      "Perfil visual de la red (c.style). Natural y Cinematic usan Gradación de estilo."))
+            {
+                cfg->MochizukiRenoStyle = static_cast<uint32_t>(mzStyle);
+                MarkDirty();
+            }
+
+            bool styleGrade = cfg->MochizukiStyleGrade.value_or_default();
+            if (PunkWidgets::ToggleRow("Gradación de estilo (Style grade)", &styleGrade, mzStyle == 0,
+                                       "Diferencia Natural y Cinematic como la DLL de NVIDIA (sin efecto en Standard)."))
+            {
+                cfg->MochizukiStyleGrade = styleGrade;
+                MarkDirty();
+            }
+
+            float mzTone = cfg->MochizukiRenoLocalTone.value_or_default();
+            if (PunkWidgets::SliderFloatRow("Tono local (iluminación)", &mzTone, 0.0f, 1.0f, 0.50f, "%.2f", true))
+            {
+                cfg->MochizukiRenoLocalTone = mzTone;
+                MarkDirty();
+            }
+            float mzStruct = cfg->MochizukiRenoLocalStructure.value_or_default();
+            if (PunkWidgets::SliderFloatRow("Estructura local", &mzStruct, 0.0f, 2.0f, 1.00f, "%.2f", true))
+            {
+                cfg->MochizukiRenoLocalStructure = mzStruct;
+                MarkDirty();
+            }
+            bool mzAutoMask = cfg->MochizukiRenoAutoMask.value_or_default();
+            if (PunkWidgets::ToggleRow("Máscara automática de piel", &mzAutoMask))
+            {
+                cfg->MochizukiRenoAutoMask = mzAutoMask;
+                MarkDirty();
+            }
+            if (mzAutoMask)
+            {
+                float mzSkin = cfg->MochizukiRenoSkinStructure.value_or_default();
+                if (PunkWidgets::SliderFloatRow("Estructura de piel", &mzSkin, 0.0f, 2.0f, 1.00f, "%.2f", true))
+                {
+                    cfg->MochizukiRenoSkinStructure = mzSkin;
+                    MarkDirty();
+                }
+            }
+        }
+
+        PunkWidgets::SectionHeader("Temporal y rendimiento (Mochizuki)");
         {
             static constexpr const char* kFovLbls[] = { "Apagado", "Ligero (~80%)", "Medio (~70%)", "Fuerte (~48%)",
                                                         "Personalizado (INI)" };
             int fov = std::clamp(cfg->NrFoveation.value_or_default(), 0, 4);
-            if (PunkWidgets::ComboRow("Foveated NR", &fov, kFovLbls, 5, 220.0f, false,
-                                      "Resolución completa al centro y menor en bordes para acelerar la red (reconstruye)."))
+            if (PunkWidgets::ComboRow("Foveated NR", &fov, kFovLbls, 5, 220.0f, !mzIsBeforeSr,
+                                      mzIsBeforeSr
+                                          ? "Resolución completa al centro y menor en bordes para acelerar la red (reconstruye)."
+                                          : "Solo aplica en modo Antes del escalador (Pre-SR)."))
             {
                 cfg->NrFoveation = fov;
                 MarkDirty();
             }
-        }
-
-        bool styleGrade = cfg->MochizukiStyleGrade.value_or_default();
-        if (PunkWidgets::ToggleRow("Gradación de estilo (Style grade)", &styleGrade))
-        {
-            cfg->MochizukiStyleGrade = styleGrade;
-            MarkDirty();
         }
 
         bool mzTemp = cfg->MochizukiTemporal.has_value() ? cfg->MochizukiTemporal.value()
@@ -4283,13 +4445,15 @@ void RenderTabNeural(float /*menuResScale*/)
         if (mzTemp)
         {
             float hStr = cfg->MochizukiHistoryStrength.value_or_default();
-            if (PunkWidgets::SliderFloatRow("Fuerza de historial", &hStr, 0.0f, 1.0f, 0.5f, "%.2f", true))
+            if (PunkWidgets::SliderFloatRow("Fuerza de historial", &hStr, 0.0f, 1.0f, 1.00f, "%.2f", true))
             {
                 cfg->MochizukiHistoryStrength = hStr;
                 MarkDirty();
             }
             bool jHist = cfg->MochizukiJitterHistory.value_or_default();
-            if (PunkWidgets::ToggleRow("Historial alineado con jitter", &jHist))
+            if (PunkWidgets::ToggleRow("Historial alineado con jitter", &jHist, !mzIsBeforeSr,
+                                       mzIsBeforeSr ? "Compensa el jitter de cámara antes del escalador."
+                                                    : "Solo aplica en modo Antes del escalador (Pre-SR)."))
             {
                 cfg->MochizukiJitterHistory = jHist;
                 MarkDirty();
@@ -4304,12 +4468,24 @@ void RenderTabNeural(float /*menuResScale*/)
             MarkDirty();
         }
 
+        ImGui::BeginDisabled(!mzIsBeforeSr);
         float mzStab = cfg->MochizukiStabilizerStrength.value_or_default();
-        if (PunkWidgets::SliderFloatRow("Estabilizador residual", &mzStab, 0.0f, 1.0f, 0.0f, "%.2f", true))
+        if (PunkWidgets::SliderFloatRow("Estabilizador residual", &mzStab, 0.0f, 1.0f, 0.0f, "%.2f", true, false,
+                                        "Solo Pre-SR: suaviza micro-parpadeo del efecto (0 = apagado, 0 ms)."))
         {
             cfg->MochizukiStabilizerStrength = mzStab;
             MarkDirty();
         }
+        if (mzStab > 0.0f)
+        {
+            float mzStabThr = cfg->MochizukiStabilizerThreshold.value_or_default();
+            if (PunkWidgets::SliderFloatRow("Umbral estabilizador", &mzStabThr, 0.5f, 8.0f, 2.0f, "%.1f / 255", true))
+            {
+                cfg->MochizukiStabilizerThreshold = mzStabThr;
+                MarkDirty();
+            }
+        }
+        ImGui::EndDisabled();
 
         bool aco = cfg->MochizukiAco.value_or_default();
         if (PunkWidgets::ToggleRow("Código máquina ACO (RDNA 4)", &aco, false,
@@ -4333,9 +4509,57 @@ void RenderTabNeural(float /*menuResScale*/)
             }
         }
 
+        if (ImGui::CollapsingHeader("Preprocesado y benchmark (Mochizuki)"))
+        {
+            bool prep = cfg->MochizukiPreprocess.value_or_default();
+            if (PunkWidgets::ToggleRow("Activar preprocesado", &prep, false,
+                                       "Ajusta exposición/curva vista por la red y la revierte tras la inferencia."))
+            {
+                cfg->MochizukiPreprocess = prep;
+                MarkDirty();
+            }
+            ImGui::BeginDisabled(!prep);
+            static constexpr const char* kPrepExp[] = { "Apagado", "Auto", "Fijo (solo bias)" };
+            int pExp = std::clamp(static_cast<int>(cfg->MochizukiPreprocessExposure.value_or_default()), 0, 2);
+            if (PunkWidgets::ComboRow("Exposición", &pExp, kPrepExp, 3, 190.0f))
+            {
+                cfg->MochizukiPreprocessExposure = static_cast<uint32_t>(pExp);
+                MarkDirty();
+            }
+            deferredFloatRow("Bias exposición (EV)", cfg->MochizukiPreprocessBias, -3.0f, 3.0f, 0.0f, "%+.2f",
+                             "Sesgo de exposición visto por la red. Commit al soltar.");
+            static constexpr const char* kPrepCurves[] = { "Ninguna", "Neutral", "Reinhard", "Filmic", "GT", "ACES",
+                                                           "AgX" };
+            int pCurve = std::clamp(static_cast<int>(cfg->MochizukiPreprocessCurve.value_or_default()), 0, 6);
+            if (PunkWidgets::ComboRow("Curva", &pCurve, kPrepCurves, 7, 170.0f))
+            {
+                cfg->MochizukiPreprocessCurve = static_cast<uint32_t>(pCurve);
+                MarkDirty();
+            }
+            deferredFloatRow("Contraste", cfg->MochizukiPreprocessContrast, 0.5f, 2.0f, 1.0f, "%.2f",
+                             "Contraste de preprocesado. Commit al soltar.");
+            deferredFloatRow("Saturación", cfg->MochizukiPreprocessSaturation, 0.05f, 2.0f, 1.0f, "%.2f",
+                             "Saturación de preprocesado. Commit al soltar.");
+            bool pInv = cfg->MochizukiPreprocessInverse.value_or_default();
+            if (PunkWidgets::ToggleRow("Inversa acotada (HDR)", &pInv))
+            {
+                cfg->MochizukiPreprocessInverse = pInv;
+                MarkDirty();
+            }
+            ImGui::EndDisabled();
+
+            bool netOnly = !cfg->MochizukiApplyModel.value_or_default();
+            if (PunkWidgets::ToggleRow("Solo red (sin aplicar efecto · benchmark)", &netOnly, false,
+                                       "Mide el coste GPU de la red dejando el cuadro original visible."))
+            {
+                cfg->MochizukiApplyModel = !netOnly;
+                MarkDirty();
+            }
+        }
+
         ImGui::PushStyleColor(ImGuiCol_Text, pal.textMut);
-        ImGui::TextWrapped("Nota: MochizukiNrRuntime.dll 0.0.9-component usa controles base (campos reno_* extendidos "
-                           "quedan como deuda técnica para Mochi 0.1.0).");
+        ImGui::TextWrapped("Nota: MochizukiNrRuntime.dll 0.0.9-component usa controles base y espejados (campos "
+                           "reno_* extendidos quedan como deuda técnica para Mochi 0.1.0).");
         ImGui::PopStyleColor();
     }
     // ========================================================================
@@ -4354,13 +4578,13 @@ void RenderTabNeural(float /*menuResScale*/)
         if (temporal)
         {
             float sm = cfg->LmxxfSmoothStrength.value_or_default();
-            if (PunkWidgets::SliderFloatRow("Suavizado temporal", &sm, 0.0f, 1.0f, 0.0f, "%.2f", true))
+            if (PunkWidgets::SliderFloatRow("Suavizado temporal", &sm, 0.0f, 1.0f, 0.80f, "%.2f", true))
             {
                 cfg->LmxxfSmoothStrength = sm;
                 MarkDirty();
             }
             float smT = cfg->LmxxfSmoothThreshold.value_or_default();
-            if (PunkWidgets::SliderFloatRow("Umbral de suavizado", &smT, 1.0f, 32.0f, 8.0f, "%.0f / 255", true))
+            if (PunkWidgets::SliderFloatRow("Umbral de suavizado", &smT, 1.0f, 32.0f, 10.0f, "%.0f / 255", true))
             {
                 cfg->LmxxfSmoothThreshold = smT;
                 MarkDirty();
@@ -4380,10 +4604,19 @@ void RenderTabNeural(float /*menuResScale*/)
             MarkDirty();
         }
         int passes = std::clamp(static_cast<int>(cfg->DlssNrPasses.value_or_default()), 1, 3);
-        if (PunkWidgets::SliderIntRow("Pasadas", &passes, 1, 3, 1, "%d"))
         {
-            cfg->DlssNrPasses = static_cast<uint32_t>(passes);
-            MarkDirty();
+            static constexpr const char* kPassLbls[] = { "1×", "2×", "3×" };
+            int pIdx = passes - 1;
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextUnformatted("Pasadas");
+            PunkWidgets::ItemTooltip("Ejecuta la red varias veces seguidas (cada pasada suma coste GPU completo).");
+            SameLineRight(CalcSegmentedWidth(kPassLbls, 3));
+            if (PunkWidgets::Segmented("##LmxxfPasses", &pIdx, kPassLbls, 3))
+            {
+                passes = pIdx + 1;
+                cfg->DlssNrPasses = static_cast<uint32_t>(passes);
+                MarkDirty();
+            }
         }
         if (passes == 3)
         {
@@ -4430,7 +4663,9 @@ void RenderTabNeural(float /*menuResScale*/)
             MarkDirty();
         }
         bool vitReuse = cfg->LmxxfVitReuse.value_or_default();
-        if (PunkWidgets::ToggleRow("Reutilizar en escenas estáticas", &vitReuse))
+        if (PunkWidgets::ToggleRow("Reutilizar en escenas estáticas", &vitReuse, passes > 1,
+                                   passes > 1 ? "Solo aplica con 1 pasada."
+                                              : "Reutiliza trabajo previo cuando la cámara está quieta."))
         {
             cfg->LmxxfVitReuse = vitReuse;
             MarkDirty();
@@ -4440,6 +4675,57 @@ void RenderTabNeural(float /*menuResScale*/)
         {
             cfg->LmxxfCompact1080 = compact;
             MarkDirty();
+        }
+
+        if (ImGui::CollapsingHeader("Composición RenoDX y depuración (lmxxf)"))
+        {
+            bool renoOn = cfg->DlssNrRenoComposition.value_or_default();
+            if (PunkWidgets::ToggleRow("Activar composición RenoDX", &renoOn))
+            {
+                cfg->DlssNrRenoComposition = renoOn;
+                MarkDirty();
+            }
+            ImGui::BeginDisabled(!renoOn);
+            float rInt = cfg->DlssNrRenoIntensity.value_or_default();
+            if (PunkWidgets::SliderFloatRow("Intensidad composición", &rInt, 0.0f, 2.0f, 1.0f, "%.2f", true))
+            {
+                cfg->DlssNrRenoIntensity = rInt;
+                MarkDirty();
+            }
+            float guard = cfg->DlssNrRenoGuard.value_or_default();
+            if (PunkWidgets::SliderFloatRow("Límite de altas luces", &guard, 1.0f, 8.0f, 2.0f, "%.1f×", true))
+            {
+                cfg->DlssNrRenoGuard = guard;
+                MarkDirty();
+            }
+            float rCol = cfg->DlssNrRenoColour.value_or_default();
+            if (PunkWidgets::SliderFloatRow("Color de composición", &rCol, 0.0f, 1.0f, 1.0f, "%.2f", true))
+            {
+                cfg->DlssNrRenoColour = rCol;
+                MarkDirty();
+            }
+            float rClamp = cfg->DlssNrRenoChromaClamp.value_or_default();
+            if (PunkWidgets::SliderFloatRow("Límite cromático", &rClamp, 0.25f, 2.0f, 1.0f, "%.2f stops", true))
+            {
+                cfg->DlssNrRenoChromaClamp = rClamp;
+                MarkDirty();
+            }
+            bool ped = cfg->DlssNrRenoPedestal.value_or_default();
+            if (PunkWidgets::ToggleRow("Eliminar elevación de negros", &ped))
+            {
+                cfg->DlssNrRenoPedestal = ped;
+                MarkDirty();
+            }
+            ImGui::EndDisabled();
+
+            static constexpr const char* kDbgViews[] = { "Apagada", "Entrada de la red", "Salida de la red",
+                                                         "Diferencia (×20)", "Tinte" };
+            int dbgIdx = std::clamp(static_cast<int>(cfg->DlssNrDebugView.value_or_default()), 0, 4);
+            if (PunkWidgets::ComboRow("Vista de depuración", &dbgIdx, kDbgViews, 5, 200.0f))
+            {
+                cfg->DlssNrDebugView = static_cast<uint32_t>(dbgIdx);
+                MarkDirty();
+            }
         }
     }
 

@@ -2490,7 +2490,7 @@ static void RenderMenuBody(Config* config, float menuResScale, bool embeddedInPu
                     if (runtime && std::strcmp(layout->name, runtime) == 0)
                     {
                         hasScale = layout->scale != 0;
-                        hasQuality = layout->quality != 0;
+                        hasQuality = (layout->quality != 0) || (layout->abi >= 3 && layout->nrdxInit != 0);
                         hasToneCurve = layout->toneCurve != 0;
                     }
                 // One strength for both ways of putting the network back: the runtime's Scale, or with the RenoDX
