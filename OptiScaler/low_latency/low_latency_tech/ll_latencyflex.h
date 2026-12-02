@@ -21,6 +21,7 @@ class LatencyFlex : public LowLatencyTech
     uint64_t frame_time = 1;
     uint64_t target = 0;
     uint64_t frame_id = 0;
+    uint64_t timeout_events = 0;
     bool needs_reset = false;
 
     void lfx_sleep(uint64_t frame_id);

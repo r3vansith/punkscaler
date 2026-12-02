@@ -14,6 +14,7 @@
 #include <fsr4/FSR4DriverProviderDx12.h>
 #include <fsr4/FSR4Models.h>
 #include <fsr4/FSR4Presets.h>
+#include <misc/IdentifyGpu.h>
 
 #include <ffx_api.h>
 #include <detours/detours.h>
@@ -497,6 +498,104 @@ class FfxApiProxy
         return loadResult;
     }
 
+    static std::wstring ResolveFfxSrOverridePath()
+    {
+        const auto& cfg = *Config::Instance();
+        if (cfg.FfxDx12SRPath.has_value() && !cfg.FfxDx12SRPath.value().empty())
+            return cfg.FfxDx12SRPath.value();
+
+        const auto dllDir = Util::DllPath().parent_path();
+        const auto optiDir = dllDir / L"OptiScaler";
+        std::error_code ec;
+
+        const auto tryFirstExisting = [&ec](std::initializer_list<std::filesystem::path> paths) -> std::wstring
+        {
+            for (const auto& p : paths)
+            {
+                if (!p.empty() && std::filesystem::exists(p, ec))
+                    return p.wstring();
+            }
+            return L"";
+        };
+
+        const auto variant = cfg.FfxSrVariant.value_or_default();
+        if (_stricmp(variant.c_str(), "community-4.1.1b") == 0)
+        {
+            auto found = tryFirstExisting({
+                optiDir / L"FSR4_Community_4.1.1B" / L"amd_fidelityfx_upscaler_dx12.dll",
+                dllDir / L"FSR4_Community_4.1.1B" / L"amd_fidelityfx_upscaler_dx12.dll",
+            });
+            if (!found.empty())
+                return found;
+        }
+        else if (_stricmp(variant.c_str(), "helixsr") == 0)
+        {
+            if (cfg.HelixSRPath.has_value() && !cfg.HelixSRPath.value().empty() &&
+                std::filesystem::exists(cfg.HelixSRPath.value(), ec))
+                return cfg.HelixSRPath.value();
+            auto found = tryFirstExisting({
+                optiDir / L"HelixSR" / L"amd_fidelityfx_upscaler_dx12.dll",
+                dllDir / L"HelixSR" / L"amd_fidelityfx_upscaler_dx12.dll",
+            });
+            if (!found.empty())
+                return found;
+        }
+        else if (_stricmp(variant.c_str(), "wronggpu") == 0)
+        {
+            if (cfg.WrongGpuFfxPath.has_value() && !cfg.WrongGpuFfxPath.value().empty() &&
+                std::filesystem::exists(cfg.WrongGpuFfxPath.value(), ec))
+                return cfg.WrongGpuFfxPath.value();
+            auto found = tryFirstExisting({
+                optiDir / L"wronggpu" / L"amd_fidelityfx_upscaler_dx12.dll",
+                dllDir / L"wronggpu" / L"amd_fidelityfx_upscaler_dx12.dll",
+            });
+            if (!found.empty())
+                return found;
+        }
+        else if (_stricmp(variant.c_str(), "d4r") == 0)
+        {
+            auto found = tryFirstExisting({
+                optiDir / L"d4r" / L"amd_fidelityfx_upscaler_dx12.dll",
+                dllDir / L"d4r" / L"amd_fidelityfx_upscaler_dx12.dll",
+            });
+            if (!found.empty())
+                return found;
+        }
+
+        // FSR4Fast INT8 shader overrides (strictly RDNA 2 / RDNA 3 only — RDNA 4 / RX 9000 excluded)
+        const auto fastMode = cfg.Fsr4FastShaders.value_or_default();
+        if (!fastMode.empty() && _stricmp(fastMode.c_str(), "off") != 0)
+        {
+            const auto gpu = IdentifyGpu::getPrimaryGpu();
+            const bool isRdna4 = gpu.realFsr4Support == FSR4Support::FP8;
+            if (!isRdna4 && gpu.vendorId == VendorId::AMD)
+            {
+                std::filesystem::path rel;
+                if (_stricmp(fastMode.c_str(), "exact") == 0)
+                    rel = L"FSR4Fast\\desktop\\exact\\amd_fidelityfx_upscaler_dx12.dll";
+                else if (_stricmp(fastMode.c_str(), "lossy") == 0)
+                    rel = L"FSR4Fast\\desktop\\lossy\\amd_fidelityfx_upscaler_dx12.dll";
+                else if (_stricmp(fastMode.c_str(), "exact-experimental") == 0)
+                    rel = L"FSR4Fast\\desktop-r2\\exact-experimental\\amd_fidelityfx_upscaler_dx12.dll";
+                else if (_stricmp(fastMode.c_str(), "lossy-experimental") == 0)
+                    rel = L"FSR4Fast\\desktop-r2\\lossy-experimental\\amd_fidelityfx_upscaler_dx12.dll";
+
+                if (!rel.empty())
+                {
+                    auto found = tryFirstExisting({ optiDir / rel, dllDir / rel });
+                    if (!found.empty())
+                        return found;
+                }
+            }
+            else if (isRdna4)
+            {
+                LOG_INFO("FSR4Fast ignored on RDNA4 (RX 9000 uses native FP8 FSR 4)");
+            }
+        }
+
+        return L"";
+    }
+
     static bool InitFfxDx12_SR(HMODULE module = nullptr)
     {
         return LoadFfxModuleDx12(
@@ -505,7 +604,7 @@ class FfxApiProxy
                 FSR4Presets::Hook(hMod);
                 FSR4Models::Hook(hMod);
             },
-            Config::Instance()->FfxDx12SRPath.value_or(L""));
+            ResolveFfxSrOverridePath());
     }
 
     static bool InitFfxDx12_FG(HMODULE module = nullptr)

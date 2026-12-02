@@ -140,6 +140,7 @@ static bool CheckForFGStatus()
 
         Config::Instance()->FGNvngxReplacement.set_volatile_value(FGNvngxReplacement::None);
         State::Instance().activeFgNvngx = Config::Instance()->FGNvngxReplacement.value_or_default();
+        State::Instance().activeFgNvngxCustomName = Config::Instance()->FGNvngxCustomName.value_or_default();
     }
 
     if (State::Instance().activeFgOutput == FGOutput::NoFG)

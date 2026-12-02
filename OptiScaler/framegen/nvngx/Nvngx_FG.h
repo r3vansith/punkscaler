@@ -8,6 +8,13 @@
 #include <shaders/hud_copy/HudCopy_Vk.h>
 #include "IFGNvngx.h"
 
+#include <atomic>
+#include <mutex>
+#include <shared_mutex>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
 class Nvngx_FG
 {
   private:
@@ -18,13 +25,56 @@ class Nvngx_FG
         unsigned int id;
         NVSDK_NGX_Handle* nativeHandle = nullptr;
         std::shared_mutex handleMutex {}; // FFX is not mutex'ed and replies on this
+        NVSDK_NGX_Feature featureId = NVSDK_NGX_Feature_FrameGeneration;
+        std::unique_ptr<NVNGX_Parameters> createParams {};
+        std::atomic<bool> needsRecreate { false };
+        std::atomic<int> forceResetFrames { 0 };
+
+        explicit Nvngx_FG_Handle(unsigned int handleId) : id(handleId) {}
+    };
+
+    struct CachedProvider
+    {
+        std::unique_ptr<IFGNvngx> instance;
+        bool dx12Initialized = false;
+    };
+
+    struct CachedD3D12Init
+    {
+        bool valid = false;
+        bool usedExt = true;
+        unsigned long long appId = 0;
+        std::wstring appDataPath;
+        ID3D12Device* device = nullptr;
+        NVSDK_NGX_Version sdkVersion = NVSDK_NGX_Version_API;
+        bool hasFeatureInfo = false;
+        NVSDK_NGX_FeatureCommonInfo featureInfo {};
+        std::vector<std::wstring> featurePathsStorage;
+        std::vector<const wchar_t*> featurePathsPtrs;
     };
 
     static inline std::atomic_uint32_t lastIdCreated = 0;
-    static inline std::unique_ptr<IFGNvngx> _provider;
+    static inline std::shared_mutex _swapMutex;
+    static inline std::recursive_mutex _providerMutex;
+    static inline std::unordered_map<std::string, CachedProvider> _providerCache;
+    static inline CachedProvider* _activeProviderEntry = nullptr;
+    static inline std::atomic<IFGNvngx*> _fastActiveProvider { nullptr };
+    static inline std::vector<Nvngx_FG_Handle*> _activeHandles;
+    static inline CachedD3D12Init _cachedD3D12Init {};
+
+    static inline std::mutex _pendingMutex;
+    static inline std::atomic<bool> _swapPending { false };
+    static inline FGNvngxReplacement _pendingType = FGNvngxReplacement::None;
+    static inline std::string _pendingCustomName {};
+    static inline double _pendingRequestedAtMs = 0.0;
+    static inline int _pendingPresentTicks = 0;
+
     static inline std::unique_ptr<HudCopy_Dx12> _hudCopyDx12;
     static inline std::unique_ptr<HudCopy_Vk> _hudCopyVk;
 
+    static std::string makeProviderKey(FGNvngxReplacement type, const std::string& customName);
+    static std::string formatProviderLabel(FGNvngxReplacement type, const std::string& customName);
+    static CachedProvider* getOrCreateCachedProviderLocked(FGNvngxReplacement type, const std::string& customName);
     static IFGNvngx* getProvider();
 
   public:
@@ -33,6 +83,13 @@ class Nvngx_FG
     static bool isVulkanAvailable();
     static feature_version version();
     static feature_version extraVersion();
+    static std::string activeProviderName();
+
+    // Live D3D12 NVNGX provider hot-swap
+    static bool CanHotSwapTo(FGNvngxReplacement target, const std::string& customName, std::string* outReason = nullptr);
+    static bool RequestHotSwap(FGNvngxReplacement target, const std::string& customName);
+    static bool IsHotSwapPending();
+    static void TickHotSwap(ID3D12Device* device, ID3D12CommandQueue* queue);
 
     // TODO: nukem-specific, unify
     static void setDebugView(bool enabled);

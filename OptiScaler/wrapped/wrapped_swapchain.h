@@ -80,6 +80,17 @@ class DECLSPEC_UUID("3af622a3-82d0-49cd-994f-cce05122c222") WrappedIDXGISwapChai
     // implement IDXGISwapChain4
     HRESULT STDMETHODCALLTYPE SetHDRMetaData(DXGI_HDR_METADATA_TYPE Type, UINT Size, void* pMetaData) override;
 
+    struct PresentCache
+    {
+        IUnknown* resolvedDevicePtr = nullptr;
+        bool isD3D11 = false;
+        ID3D11Device* d3d11Device = nullptr;
+        ID3D12CommandQueue* d3d12Queue = nullptr;
+        ID3D12Device* d3d12Device = nullptr;
+        bool descValid = false;
+        DXGI_SWAP_CHAIN_DESC desc {};
+    };
+
   private:
     IDXGISwapChain* _real = nullptr;
     IDXGISwapChain1* _real1 = nullptr;
@@ -100,6 +111,8 @@ class DECLSPEC_UUID("3af622a3-82d0-49cd-994f-cce05122c222") WrappedIDXGISwapChai
     IUnknown* _device = nullptr;
 
     HWND _handle = nullptr;
+
+    PresentCache _presentCache {};
 
 #ifdef USE_LOCAL_MUTEX
     OwnedMutex _localMutex;

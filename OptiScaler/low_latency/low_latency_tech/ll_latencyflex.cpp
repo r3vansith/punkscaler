@@ -6,7 +6,10 @@
 void LatencyFlex::lfx_sleep(uint64_t reflex_frame_id)
 {
     if (!is_enabled())
+    {
+        timeout_events = 0;
         return;
+    }
 
     deinit_mutex.lock();
 
@@ -21,8 +24,8 @@ void LatencyFlex::lfx_sleep(uint64_t reflex_frame_id)
     if (needs_reset)
     {
         LOG_INFO("LFX Reset");
-        eepy(200000000ULL);
         frame_id = 1;
+        timeout_events = 0;
         needs_reset = false;
 
         if (ctx)
@@ -47,7 +50,6 @@ void LatencyFlex::lfx_sleep(uint64_t reflex_frame_id)
 
     if (target > current_timestamp)
     {
-        static uint64_t timeout_events = 0;
         uint64_t timeout_timestamp = current_timestamp + 50000000ULL;
         if (target > timeout_timestamp)
         {

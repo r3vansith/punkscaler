@@ -151,6 +151,15 @@ void FillMochizukiControls(const Config& cfg, MochizukiNrControls& c)
 #undef MZR_F
 #undef MZR_U
 #undef MZR_B
+    // Mirror the primary RenoDX controls into the documented top-level MochizukiNrControls fields
+    // so runtimes that read the base ABI (e.g. amdnr-mochi009) apply Intensity, Style, Local tone,
+    // Local structure, Skin structure and Auto mask live in the RenoDX stage.
+    c.intensity = c.reno_intensity;
+    c.style = c.reno_style;
+    c.local_tone = c.reno_local_tone;
+    c.local_structure = c.reno_local_structure;
+    c.skin_structure = c.reno_auto_mask ? c.reno_skin_structure : -1.0f;
+    c.automatic_mask = c.reno_auto_mask;
 }
 
 // The live mochizuki session's last MochizukiNrGetInfo, for the menu (LmxxfBackend::MochizukiInfo). The product
@@ -510,7 +519,9 @@ bool LmxxfBackend::EnsureSession()
             LOG_WARN("lmxxf: LMXXF_WEIGHTS_DIR unset (PrepareSession may fail without tiled weights)");
     }
 
-    const auto modules = ResolveModulesDir(directory);
+    // mochizuki 0.0.9+ uses assets_directory as its root for dlssnr-amd/ (models, ACO, shaders) and logs;
+    // only lmxxf loads HIP kernels from lmxxf-modules/.
+    const auto modules = Lmxxf() ? ResolveModulesDir(directory) : directory;
     const std::wstring modulesW = WidenPath(modules);
     if (verbose)
     {
@@ -547,13 +558,20 @@ bool LmxxfBackend::EnsureSession()
     if (!Lmxxf() && Config::Instance()->MochizukiRdna2Int8.value_or_default())
         SetEnvironmentVariableA("MZ_RDNA2_INT8", "1");
     void* ctx = nullptr;
-    int32_t createRc = api->table.Create(&info, &ctx);
-    // A runtime from before ACO refuses the flag: it runs without it.
-    if (createRc == LMXXF_NR_INVALID_ARGUMENT && (info.flags & LMXXF_NR_CREATE_FLAG_ACO))
+    int32_t createRc;
     {
-        LOG_WARN("mochizuki: this MochizukiNrRuntime.dll has no ACO; MochizukiAco is ignored");
-        info.flags &= ~uint32_t(LMXXF_NR_CREATE_FLAG_ACO);
+        // mochizuki 0.0.9+ probes AMD's Vulkan driver and runs a D3D12 canary during Create;
+        // keep OptiScaler's Vulkan/D3D device hooks out of its private instances.
+        ScopedSkipVulkanHooks skipVulkanHooks {};
+        ScopedCreatingD3DDevice creatingDevice {};
         createRc = api->table.Create(&info, &ctx);
+        // A runtime from before ACO refuses the flag: it runs without it.
+        if (createRc == LMXXF_NR_INVALID_ARGUMENT && (info.flags & LMXXF_NR_CREATE_FLAG_ACO))
+        {
+            LOG_WARN("mochizuki: this MochizukiNrRuntime.dll has no ACO; MochizukiAco is ignored");
+            info.flags &= ~uint32_t(LMXXF_NR_CREATE_FLAG_ACO);
+            createRc = api->table.Create(&info, &ctx);
+        }
     }
     if (createRc != LMXXF_NR_OK || !ctx)
     {
@@ -1034,7 +1052,10 @@ ID3D12Resource* LmxxfBackend::Record(ID3D12GraphicsCommandList* cmd, const AmdPr
         // mochizuki's own keys; its network has no debug view, so debug_view stays 0. The RenoDX stage composes with
         // its own strengths and scale: these fields keep the runtime's defaults.
         const MochizukiFrameSettings mz = MochizukiFrame(*Config::Instance());
-        fi.transfer_strength = fi.color_strength = fi.model_scale = 1.0f;
+        fi.transfer_strength =
+            std::clamp(Config::Instance()->MochizukiRenoTransferStrength.value_or_default(), 0.0f, 1.0f);
+        fi.color_strength = std::clamp(Config::Instance()->MochizukiRenoColorStrength.value_or_default(), 0.0f, 1.0f);
+        fi.model_scale = std::clamp(Config::Instance()->MochizukiRenoResolutionScale.value_or_default(), 0.33f, 1.0f);
         fi.passes = mz.passes;
         fi.flags |= mz.flags;
     }
@@ -1109,23 +1130,32 @@ ID3D12Resource* LmxxfBackend::Record(ID3D12GraphicsCommandList* cmd, const AmdPr
         fi.flags |= LMXXF_NR_FRAME_FLAG_FIRST_PASS;
     LmxxfNrJob job {};
     job.struct_size = wantFirst ? uint32_t(sizeof(job)) : uint32_t(offsetof(LmxxfNrJob, first_pass_output));
-    int32_t frameRc = api->table.PrepareFrame(session, &fi, &job);
-    if (wantFirst && frameRc == LMXXF_NR_INVALID_ARGUMENT)
+    int32_t frameRc;
     {
-        firstPassRefused = true;
-        LOG_WARN("{}: the runtime gives no first pass (older than this OptiScaler); person protection stays off with "
-                 "more than one pass",
-                 Lmxxf() ? "lmxxf" : "mochizuki");
-        fi.flags &= ~LMXXF_NR_FRAME_FLAG_FIRST_PASS;
-        job = {};
-        job.struct_size = uint32_t(offsetof(LmxxfNrJob, first_pass_output));
+        // mochizuki 0.0.9+ lazily creates its private Vulkan instance/device on the first PrepareFrame;
+        // skipping Vulkan/D3D hooks prevents OptiScaler/OpenRR from injecting extensions or hooking its queue.
+        ScopedSkipVulkanHooks skipVulkanHooks {};
+        ScopedCreatingD3DDevice creatingDevice {};
         frameRc = api->table.PrepareFrame(session, &fi, &job);
+        if (wantFirst && frameRc == LMXXF_NR_INVALID_ARGUMENT)
+        {
+            firstPassRefused = true;
+            LOG_WARN("{}: the runtime gives no first pass (older than this OptiScaler); person protection stays off with "
+                     "more than one pass",
+                     Lmxxf() ? "lmxxf" : "mochizuki");
+            fi.flags &= ~LMXXF_NR_FRAME_FLAG_FIRST_PASS;
+            job = {};
+            job.struct_size = uint32_t(offsetof(LmxxfNrJob, first_pass_output));
+            frameRc = api->table.PrepareFrame(session, &fi, &job);
+        }
     }
-    if (frameRc == LMXXF_NR_UNAVAILABLE && !Lmxxf())
+    if ((frameRc == LMXXF_NR_UNAVAILABLE || frameRc == 6) && !Lmxxf())
     {
         // Building its network, or declining this frame; the reason goes to the menu, the details to its own log.
+        // Mochizuki 0.0.9+ returns status 6 (building in background) in addition to LMXXF_NR_UNAVAILABLE (4).
         char err[256] {};
-        api->table.GetLastError(err, sizeof err);
+        if (api->table.GetLastError)
+            api->table.GetLastError(err, sizeof err);
         SetStatus((std::string("lmxxf: ") + err).c_str());
         return nullptr;
     }

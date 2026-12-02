@@ -1,14 +1,17 @@
 ﻿#include <pch.h>
 
 #include "Streamline_Hooks.h"
+#include <framegen/openfg/OpenFG_Pacer.h>
 
 #include <Util.h>
 #include <Config.h>
 
 #include <nvapi/fakenvapi.h>
+#include <hooks/Reflex_Hooks.h>
 #include <misc/IdentifyGpu.h>
 #include <framegen/nvngx/Nvngx_FG.h>
 #include <dlssnr/amd/AmdBridge.h>
+#include <dlssnr/amd/AmdPreSr.h>
 #include <framegen/dlssg/MfgUnlock.h>
 #include <framegen/xefg/XeFG_Dx12.h>
 #include <proxies/KernelBase_Proxy.h>
@@ -1119,6 +1122,13 @@ sl::Result StreamlineHooks::hkslInit(const sl::Preferences& pref, uint64_t sdkVe
         }
     }
 
+    // To prevent mixed up OTA situations (must run before early returns below)
+    if (Config::Instance()->DisableOTA.value_or_default())
+    {
+        localPref.flags &= ~sl::PreferenceFlags::eAllowOTA;
+        localPref.flags &= ~sl::PreferenceFlags::eLoadDownloadedPlugins;
+    }
+
     const bool neuralHubFg = IsNeuralHubFgArmed();
     const bool useNativeDlssg = neuralHubFg &&
                                 State::Instance().activeFgOutput != FGOutput::XeFG &&
@@ -1155,19 +1165,6 @@ sl::Result StreamlineHooks::hkslInit(const sl::Preferences& pref, uint64_t sdkVe
         return o_slInit(localPref, sdkVersion);
     }
 
-    // bool hookSetTag =
-    //     (State::Instance().activeFgInput == FGInput::NvngxFG || State::Instance().activeFgInput == FGInput::DLSSG);
-
-    // if (hookSetTag)
-    //     localPref->flags &= ~(sl::PreferenceFlags::eAllowOTA | sl::PreferenceFlags::eLoadDownloadedPlugins);
-
-    // To prevent mixed up OTA situations
-    if (Config::Instance()->DisableOTA.value_or_default())
-    {
-        localPref.flags &= ~sl::PreferenceFlags::eAllowOTA;
-        localPref.flags &= ~sl::PreferenceFlags::eLoadDownloadedPlugins;
-    }
-
     return o_slInit(localPref, sdkVersion);
 }
 
@@ -1176,7 +1173,10 @@ sl::Result StreamlineHooks::hkslIsFeatureSupported(sl::Feature feature, const sl
     void* retAddr = _ReturnAddress();
     LOG_INFO("slIsFeatureSupported: feature {} caller {}", (int) feature, retAddr);
 
-    if (feature == sl::kFeatureDLSS_G || feature == sl::kFeatureDLSS_RR)
+    if (feature == sl::kFeatureDLSS_G && State::Instance().activeFgInput == FGInput::DLSSG)
+        return sl::Result::eOk;
+
+    if (feature == sl::kFeatureDLSS_RR && IdentifyGpu::getPrimaryGpu().vendorId != VendorId::Nvidia)
         return sl::Result::eOk;
 
     auto result = o_slIsFeatureSupported(feature, adapterInfo);
@@ -1186,7 +1186,8 @@ sl::Result StreamlineHooks::hkslIsFeatureSupported(sl::Feature feature, const sl
 
 sl::Result StreamlineHooks::hkslIsFeatureLoaded(sl::Feature feature, bool& loaded)
 {
-    if (feature == sl::kFeatureDLSS_G || feature == sl::kFeatureDLSS_RR)
+    if ((feature == sl::kFeatureDLSS_G && State::Instance().activeFgInput == FGInput::DLSSG) ||
+        (feature == sl::kFeatureDLSS_RR && IdentifyGpu::getPrimaryGpu().vendorId != VendorId::Nvidia))
     {
         loaded = true;
         return sl::Result::eOk;
@@ -1199,8 +1200,14 @@ sl::Result StreamlineHooks::hkslGetFeatureRequirements(sl::Feature feature, sl::
 {
     LOG_INFO("slGetFeatureRequirements: feature {}", (int) feature);
 
-    if (feature == sl::kFeatureDLSS_G)
+    if (feature == sl::kFeatureDLSS_G && State::Instance().activeFgInput == FGInput::DLSSG)
         return sl::Result::eOk;
+
+    if (feature == sl::kFeatureDLSS_RR && IdentifyGpu::getPrimaryGpu().vendorId != VendorId::Nvidia)
+    {
+        requirements = {};
+        return sl::Result::eOk;
+    }
 
     auto result = o_slGetFeatureRequirements(feature, requirements);
     LOG_INFO("slGetFeatureRequirements: feature {} result: {} flags: {} driverReq: {}", (int) feature, (int) result,
@@ -2332,28 +2339,75 @@ bool StreamlineHooks::hkcommon_slOnPluginLoad(sl::param::IParameters* params, co
     return result;
 }
 
+namespace
+{
+std::atomic<double> s_lastGameDlssgSetMs { 0.0 };
+std::atomic<uint32_t> s_gameDlssgSetHits { 0 };
+std::atomic<double> s_dlssgResetUntilMs { 0.0 };
+std::atomic<int> s_dlssgResetFramesLeft { 0 };
+std::atomic<double> s_dlssgResetLastFrameMs { 0.0 };
+std::atomic<int> s_lastForwardedDlssgMode { -1 };
+std::atomic<uint32_t> s_lastForwardedDlssgFrames { 0 };
+std::atomic<bool> s_pendingDeferredDlssgApply { false };
+thread_local bool t_inUpdateDlssgOptions = false;
+
+void ArmDlssgCleanReset(double nowMs)
+{
+    // Emit eOff for at least 2 distinct rendered frames (~65 ms) so Streamline / NVNGX FG providers
+    // (Apex NR FG, XeMFG XMX, DLSS Enabler, Combo) flush their interpolation queue cleanly even when
+    // the game invokes slDLSSGSetOptions() twice within the same frame (e.g. Cyberpunk 2077).
+    s_dlssgResetUntilMs.store(nowMs + 65.0, std::memory_order_release);
+    s_dlssgResetFramesLeft.store(2, std::memory_order_release);
+    s_dlssgResetLastFrameMs.store(0.0, std::memory_order_release);
+}
+sl::DLSSGOptions CopyDlssgOptionsSafe(const sl::DLSSGOptions& options)
+{
+    sl::DLSSGOptions copy {};
+    const auto targetStructVer = copy.structVersion;
+    size_t copyBytes = sizeof(sl::DLSSGOptions);
+
+    switch (options.structVersion)
+    {
+    case 1:
+        copyBytes = offsetof(sl::DLSSGOptions, bReserved15);
+        break;
+    case 2:
+        copyBytes = offsetof(sl::DLSSGOptions, queueParallelismMode);
+        break;
+    case 3:
+        copyBytes = offsetof(sl::DLSSGOptions, enableUserInterfaceRecomposition);
+        break;
+    case 4:
+        copyBytes = offsetof(sl::DLSSGOptions, dynamicTargetFrameRate);
+        break;
+    default:
+        copyBytes = sizeof(sl::DLSSGOptions);
+        break;
+    }
+
+    memcpy(&copy, &options, copyBytes);
+    copy.structVersion = targetStructVer;
+    return copy;
+}
+} // namespace
+
 sl::Result StreamlineHooks::hkslDLSSGSetOptions(const sl::ViewportHandle& viewport, const sl::DLSSGOptions& options)
 {
     if (o_slDLSSGSetOptions == nullptr)
         return sl::Result::eErrorFeatureMissing;
 
-    lastDlssgViewport = viewport;
-    lastDlssgOptions = options;
+    // Avoid reading past the game's struct's size before storing or mutating
+    sl::DLSSGOptions newOptions = CopyDlssgOptionsSafe(options);
 
-    // Avoid reading past the game's struct's size
-    sl::DLSSGOptions newOptions {};
-    auto newStructVer = newOptions.structVersion;
-
-    if (options.structVersion == 1)
-        memcpy(&newOptions, &options, 104);
-    else if (options.structVersion == 2 || options.structVersion == 3)
-        memcpy(&newOptions, &options, 112);
-    else if (options.structVersion == 4 || options.structVersion == 5)
-        memcpy(&newOptions, &options, 120);
-    else
-        newOptions = options;
-
-    newOptions.structVersion = newStructVer;
+    const double nowMs = Util::MillisecondsNow();
+    if (!t_inUpdateDlssgOptions)
+    {
+        s_lastGameDlssgSetMs.store(nowMs, std::memory_order_relaxed);
+        s_gameDlssgSetHits.fetch_add(1, std::memory_order_relaxed);
+        std::scoped_lock lock(lastDlssgOptionsMutex);
+        lastDlssgViewport = viewport;
+        lastDlssgOptions = newOptions;
+    }
 
     auto& state = State::Instance();
 
@@ -2382,9 +2436,18 @@ sl::Result StreamlineHooks::hkslDLSSGSetOptions(const sl::ViewportHandle& viewpo
         newOptions.mode = sl::DLSSGMode::eDynamic;
     }
 
-    if (newOptions.mode == sl::DLSSGMode::eDynamic && Config::Instance()->FGDLSSGFramerateTargetDMFG.has_value())
+    if (newOptions.mode == sl::DLSSGMode::eDynamic)
     {
-        newOptions.dynamicTargetFrameRate = Config::Instance()->FGDLSSGFramerateTargetDMFG.value();
+        if (Config::Instance()->FGDLSSGFramerateTargetDMFG.has_value() &&
+            Config::Instance()->FGDLSSGFramerateTargetDMFG.value() > 0.0f)
+        {
+            newOptions.dynamicTargetFrameRate = Config::Instance()->FGDLSSGFramerateTargetDMFG.value();
+        }
+        else if (newOptions.dynamicTargetFrameRate <= 0 &&
+                 Config::Instance()->FramerateLimit.value_or_default() > 0.0f)
+        {
+            newOptions.dynamicTargetFrameRate = std::round(Config::Instance()->FramerateLimit.value_or_default());
+        }
     }
 
     LOG_TRACE("DLSSG Modified Mode: {}", magic_enum::enum_name(newOptions.mode));
@@ -2402,7 +2465,7 @@ sl::Result StreamlineHooks::hkslDLSSGSetOptions(const sl::ViewportHandle& viewpo
             Config::Instance()->FGDLSSGAdaMfgUnlock.value_or_default() && !MfgUnlock::LastStatus().ModuleFound;
 
         // Populate dlssgMfgMax once
-        if (!state.dlssgMfgMax.has_value() && !unlockPending)
+        if (!state.dlssgMfgMax.has_value() && !unlockPending && o_slDLSSGGetState != nullptr)
         {
             sl::DLSSGState localState {};
             sl::DLSSGOptions localOptions {};
@@ -2412,7 +2475,15 @@ sl::Result StreamlineHooks::hkslDLSSGSetOptions(const sl::ViewportHandle& viewpo
                 if (auto unlockedMax = MfgUnlock::UnlockedMax(); unlockedMax > localState.numFramesToGenerateMax)
                     localState.numFramesToGenerateMax = unlockedMax;
 
-                if (localState.numFramesToGenerateMax > 0 && localState.numFramesToGenerateMax < 6)
+                // Custom / replacement NVNGX FG providers publish their exact ceiling (both up and down).
+                if (state.activeFgNvngx != FGNvngxReplacement::None)
+                {
+                    const auto nvxMax = static_cast<uint32_t>((std::max)(Nvngx_FG::getMaxFakeFramesCount(), 0));
+                    if (nvxMax > 0)
+                        localState.numFramesToGenerateMax = nvxMax;
+                }
+
+                if (localState.numFramesToGenerateMax > 0 && localState.numFramesToGenerateMax < 8)
                 {
                     state.dlssgMfgMax = localState.numFramesToGenerateMax;
                     LOG_TRACE("Saving original numFramesToGenerateMax: {}", state.dlssgMfgMax.value());
@@ -2427,36 +2498,186 @@ sl::Result StreamlineHooks::hkslDLSSGSetOptions(const sl::ViewportHandle& viewpo
                 }
             }
         }
+        else if (state.activeFgNvngx != FGNvngxReplacement::None && state.dlssgMfgMax.has_value())
+        {
+            // Keep cached ceiling synchronized BOTH upward and downward across live NVNGX hot-swaps.
+            // Do not overwrite FGDLSSGOverrideInterpolationCount here — clamp newOptions.numFramesToGenerate
+            // below so returning from a 2x provider (FFX/Nukem9) to a 6x provider restores the user's multiplier.
+            const int nvxMax = Nvngx_FG::getMaxFakeFramesCount();
+            if (nvxMax > 0 && nvxMax < 8 && nvxMax != state.dlssgMfgMax.value())
+            {
+                state.dlssgMfgMax = nvxMax;
+            }
+        }
+        else if (state.activeFgNvngx == FGNvngxReplacement::None && IsNeuralHubFgArmed() &&
+                 state.dlssgMfgMax.has_value())
+        {
+            const int nhMax = static_cast<int>(AmdPreSr::NgxFgMultiFrameCountMax());
+            if (nhMax > 0 && nhMax < 8 && nhMax != state.dlssgMfgMax.value())
+                state.dlssgMfgMax = nhMax;
+        }
 
-        // Won't take effect with Dynamic
+        // Apply explicit multiplier override (0 = forced Off; >0 = fixed multiplier only when DMFG is NOT forced).
         if (Config::Instance()->FGDLSSGOverrideInterpolationCount.has_value())
         {
             auto overrideCount = Config::Instance()->FGDLSSGOverrideInterpolationCount.value();
-            if (overrideCount != 0)
-                newOptions.numFramesToGenerate = overrideCount;
-            else if (!enableDynamicMode)
+            if (overrideCount == 0)
+            {
                 newOptions.mode = sl::DLSSGMode::eOff;
+                // Streamline 2.14+ validates numFramesToGenerate > 0 even when mode == eOff.
+                newOptions.numFramesToGenerate = 1;
+            }
+            else if (!enableDynamicMode)
+            {
+                newOptions.mode = sl::DLSSGMode::eOn;
+                newOptions.numFramesToGenerate = overrideCount;
+            }
         }
-    }
-    else if (dlssgPotentiallyActive && Config::Instance()->FGDLSSGOverrideInterpolationCount.has_value() &&
-             Config::Instance()->FGDLSSGOverrideInterpolationCount.value() != 0)
-    {
-        // Once. slDLSSGSetOptions runs per frame.
-        static bool warnedNoMfg = false;
 
-        if (!warnedNoMfg)
+        // Clamp against active NVNGX replacement capability (critical when hot-swapping from 4x/6x to 2x FFX/Nukem9).
+        if (state.activeFgNvngx != FGNvngxReplacement::None)
         {
-            warnedNoMfg = true;
-            LOG_WARN("Interpolation count override ignored: Streamline {}.{}.{}, multi frame generation "
-                     "needs 2.7.1",
-                     state.streamlineVersion.major, state.streamlineVersion.minor, state.streamlineVersion.patch);
+            const int nvxMax = Nvngx_FG::getMaxFakeFramesCount();
+            if (nvxMax > 0 && nvxMax < 8)
+            {
+                if (newOptions.mode == sl::DLSSGMode::eDynamic && nvxMax == 1)
+                {
+                    newOptions.mode = sl::DLSSGMode::eOn;
+                    newOptions.numFramesToGenerate = 1;
+                }
+                else if (newOptions.mode == sl::DLSSGMode::eOn &&
+                         newOptions.numFramesToGenerate > static_cast<uint32_t>(nvxMax))
+                {
+                    newOptions.numFramesToGenerate = static_cast<uint32_t>(nvxMax);
+                }
+            }
         }
     }
+    else if (dlssgPotentiallyActive && Config::Instance()->FGDLSSGOverrideInterpolationCount.has_value())
+    {
+        if (Config::Instance()->FGDLSSGOverrideInterpolationCount.value() == 0)
+        {
+            newOptions.mode = sl::DLSSGMode::eOff;
+            newOptions.numFramesToGenerate = 1;
+        }
+        else
+        {
+            // Once. slDLSSGSetOptions runs per frame.
+            static bool warnedNoMfg = false;
+
+            if (!warnedNoMfg)
+            {
+                warnedNoMfg = true;
+                LOG_WARN("Interpolation count override ignored: Streamline {}.{}.{}, multi frame generation "
+                         "needs 2.7.1",
+                         state.streamlineVersion.major, state.streamlineVersion.minor, state.streamlineVersion.patch);
+            }
+        }
+    }
+
+    const int prevFwdMode = s_lastForwardedDlssgMode.load(std::memory_order_relaxed);
+    const uint32_t prevFwdFrames = s_lastForwardedDlssgFrames.load(std::memory_order_relaxed);
+    const bool prevWasActive =
+        (prevFwdMode == static_cast<int>(sl::DLSSGMode::eOn) || prevFwdMode == static_cast<int>(sl::DLSSGMode::eDynamic));
+    const bool nextIsActive = (newOptions.mode == sl::DLSSGMode::eOn || newOptions.mode == sl::DLSSGMode::eDynamic);
+    const bool liveTransitionNeedsFlush =
+        prevWasActive && nextIsActive &&
+        (prevFwdMode != static_cast<int>(newOptions.mode) ||
+         (newOptions.mode == sl::DLSSGMode::eOn && prevFwdFrames != newOptions.numFramesToGenerate));
+
+    if (!t_inUpdateDlssgOptions)
+    {
+        if (newOptions.mode == sl::DLSSGMode::eOff)
+        {
+            s_dlssgResetUntilMs.store(0.0, std::memory_order_release);
+            s_dlssgResetFramesLeft.store(0, std::memory_order_release);
+            s_pendingDeferredDlssgApply.store(false, std::memory_order_release);
+        }
+        else
+        {
+            if (liveTransitionNeedsFlush && s_dlssgResetFramesLeft.load(std::memory_order_acquire) <= 0 &&
+                nowMs >= s_dlssgResetUntilMs.load(std::memory_order_acquire))
+            {
+                ArmDlssgCleanReset(nowMs);
+            }
+
+            const double resetUntil = s_dlssgResetUntilMs.load(std::memory_order_acquire);
+            const int framesLeft = s_dlssgResetFramesLeft.load(std::memory_order_acquire);
+            if (nowMs < resetUntil || framesLeft > 0)
+            {
+                const double lastResetMs = s_dlssgResetLastFrameMs.load(std::memory_order_relaxed);
+                if (lastResetMs <= 0.0 || (nowMs - lastResetMs) >= 4.0)
+                {
+                    s_dlssgResetLastFrameMs.store(nowMs, std::memory_order_relaxed);
+                    if (framesLeft > 0)
+                        s_dlssgResetFramesLeft.store(framesLeft - 1, std::memory_order_release);
+                }
+                newOptions.mode = sl::DLSSGMode::eOff;
+                // Streamline 2.14+ validates numFramesToGenerate > 0 even when mode == eOff.
+                newOptions.numFramesToGenerate = 1;
+            }
+            else
+            {
+                s_pendingDeferredDlssgApply.store(false, std::memory_order_release);
+            }
+        }
+    }
+    else if (liveTransitionNeedsFlush)
+    {
+        // Do not emit eOff and eOn back-to-back within the same microsecond before any Present occurs:
+        // emit eOff now and let tickDeferredDlssgApply() re-apply the target mode after 2 clean frames.
+        ArmDlssgCleanReset(nowMs);
+        s_pendingDeferredDlssgApply.store(true, std::memory_order_release);
+        newOptions.mode = sl::DLSSGMode::eOff;
+        newOptions.numFramesToGenerate = 1;
+    }
+
+    // OpenFG 4X and up: OptiScaler presents and paces them (its pacer), Streamline runs 2X and keeps calling Evaluate
+    // once per real frame with the inputs
+    if (state.activeFgNvngx == FGNvngxReplacement::OpenFG && OpenFG::PacerInstalled())
+    {
+        // Dynamic MFG: Streamline runs 2X and the pacer picks the count per real frame
+        const bool dynamic = newOptions.mode == sl::DLSSGMode::eDynamic;
+        OpenFG::PacerSetDynamic(dynamic, newOptions.numFramesToGenerate, newOptions.dynamicTargetFrameRate);
+
+        if (dynamic)
+        {
+            newOptions.mode = sl::DLSSGMode::eOn;
+            newOptions.numFramesToGenerate = 1;
+        }
+        else
+        {
+            const bool on = newOptions.mode != sl::DLSSGMode::eOff;
+            const uint32_t forwarded = OpenFG::PacerForwardFrames(on ? newOptions.numFramesToGenerate : 0);
+
+            if (on && forwarded != 0)
+                newOptions.numFramesToGenerate = forwarded;
+        }
+    }
+
+    // Hold DLSS-G cleanly paused in eOff while a live NVNGX FG provider hot-swap is flushing.
+    if (Nvngx_FG::IsHotSwapPending())
+    {
+        newOptions.mode = sl::DLSSGMode::eOff;
+        newOptions.numFramesToGenerate = 1;
+    }
+
+    // Streamline 2.14+ rejects numFramesToGenerate == 0 even when mode == eOff.
+    if (newOptions.mode == sl::DLSSGMode::eOff && newOptions.numFramesToGenerate == 0)
+        newOptions.numFramesToGenerate = 1;
 
     state.dlssgLastSetMode = newOptions.mode;
     state.dlssgLastSetFrames = newOptions.mode == sl::DLSSGMode::eOff ? 0 : (int) newOptions.numFramesToGenerate;
+    if (newOptions.mode == sl::DLSSGMode::eOff)
+    {
+        state.dlssgDetectedInterpolationCount = 0;
+        state.dlssgActualPresentedFrames.store(0, std::memory_order_relaxed);
+        ReflexHooks::setDlssgFrameCount(0);
+    }
 
     const auto result = o_slDLSSGSetOptions(viewport, newOptions);
+    s_lastForwardedDlssgMode.store(static_cast<int>(newOptions.mode), std::memory_order_relaxed);
+    s_lastForwardedDlssgFrames.store(newOptions.numFramesToGenerate, std::memory_order_relaxed);
     static thread_local int loggedMode = -1;
     static thread_local uint32_t loggedCount = ~0u;
     if (loggedMode != static_cast<int>(newOptions.mode) || loggedCount != newOptions.numFramesToGenerate ||
@@ -2507,6 +2728,12 @@ sl::Result StreamlineHooks::hkslDLSSGGetState(const sl::ViewportHandle& viewport
             // ends ahead of this field, so the raise stays inside this branch.
             if (auto unlockedMax = MfgUnlock::UnlockedMax(); unlockedMax > state.numFramesToGenerateMax)
                 state.numFramesToGenerateMax = unlockedMax;
+            if (State::Instance().activeFgNvngx != FGNvngxReplacement::None)
+            {
+                const auto nvxMax = static_cast<uint32_t>((std::max)(Nvngx_FG::getMaxFakeFramesCount(), 0));
+                if (nvxMax > 0)
+                    state.numFramesToGenerateMax = nvxMax;
+            }
         }
 
         if (originalStructVersion >= 3)
@@ -2517,6 +2744,9 @@ sl::Result StreamlineHooks::hkslDLSSGGetState(const sl::ViewportHandle& viewport
         }
 
         State::Instance().dlssgGameDMFGSupported = newState.bIsDynamicMFGSupported == sl::eTrue;
+        State::Instance().dlssgActualPresentedFrames.store(static_cast<int>(newState.numFramesActuallyPresented),
+                                                           std::memory_order_relaxed);
+        State::Instance().dlssgActualPresentedAtMs.store(Util::MillisecondsNow(), std::memory_order_relaxed);
     }
     else
     {
@@ -2524,10 +2754,19 @@ sl::Result StreamlineHooks::hkslDLSSGGetState(const sl::ViewportHandle& viewport
         if (result != sl::Result::eOk)
             return result;
         State::Instance().dlssgGameDMFGSupported = state.bIsDynamicMFGSupported == sl::eTrue;
+        State::Instance().dlssgActualPresentedFrames.store(static_cast<int>(state.numFramesActuallyPresented),
+                                                           std::memory_order_relaxed);
+        State::Instance().dlssgActualPresentedAtMs.store(Util::MillisecondsNow(), std::memory_order_relaxed);
 
         // The wrapper's ceiling, replaced by the unlocked count.
         if (auto unlockedMax = MfgUnlock::UnlockedMax(); unlockedMax > state.numFramesToGenerateMax)
             state.numFramesToGenerateMax = unlockedMax;
+        if (State::Instance().activeFgNvngx != FGNvngxReplacement::None)
+        {
+            const auto nvxMax = static_cast<uint32_t>((std::max)(Nvngx_FG::getMaxFakeFramesCount(), 0));
+            if (nvxMax > 0)
+                state.numFramesToGenerateMax = nvxMax;
+        }
     }
 
     if (!State::Instance().dlssgGameDMFGSupported)
@@ -2543,28 +2782,30 @@ sl::Result StreamlineHooks::hkslDLSSGGetState(const sl::ViewportHandle& viewport
         const bool unlockPending =
             Config::Instance()->FGDLSSGAdaMfgUnlock.value_or_default() && !MfgUnlock::LastStatus().ModuleFound;
 
-        if (!optiState.dlssgMfgMax.has_value() && !unlockPending)
+        if (!optiState.dlssgMfgMax.has_value() && !unlockPending && result == sl::Result::eOk)
         {
-            sl::DLSSGState localState {};
-            sl::DLSSGOptions localOptions {};
-            if (o_slDLSSGGetState(viewport, localState, &localOptions) == sl::Result::eOk)
+            uint32_t ceiling = state.numFramesToGenerateMax;
+            // A wrapper ahead of the snippet can answer a lower ceiling than the patched one.
+            if (auto unlockedMax = MfgUnlock::UnlockedMax(); unlockedMax > ceiling)
+                ceiling = unlockedMax;
+            if (optiState.activeFgNvngx != FGNvngxReplacement::None)
             {
-                // A wrapper ahead of the snippet can answer a lower ceiling than the patched one.
-                if (auto unlockedMax = MfgUnlock::UnlockedMax(); unlockedMax > localState.numFramesToGenerateMax)
-                    localState.numFramesToGenerateMax = unlockedMax;
+                const auto nvxMax = static_cast<uint32_t>((std::max)(Nvngx_FG::getMaxFakeFramesCount(), 0));
+                if (nvxMax > 0)
+                    ceiling = nvxMax;
+            }
 
-                if (localState.numFramesToGenerateMax > 0 && localState.numFramesToGenerateMax < 6)
+            if (ceiling > 0 && ceiling < 8)
+            {
+                optiState.dlssgMfgMax = ceiling;
+                LOG_TRACE("Saving original numFramesToGenerateMax: {}", optiState.dlssgMfgMax.value());
+
+                // Volatile: the clamp holds for this run and leaves the ini setting alone.
+                if (Config::Instance()->FGDLSSGOverrideInterpolationCount.has_value() &&
+                    Config::Instance()->FGDLSSGOverrideInterpolationCount.value() > optiState.dlssgMfgMax.value())
                 {
-                    optiState.dlssgMfgMax = localState.numFramesToGenerateMax;
-                    LOG_TRACE("Saving original numFramesToGenerateMax: {}", optiState.dlssgMfgMax.value());
-
-                    // Volatile: the clamp holds for this run and leaves the ini setting alone.
-                    if (Config::Instance()->FGDLSSGOverrideInterpolationCount.has_value() &&
-                        Config::Instance()->FGDLSSGOverrideInterpolationCount.value() > optiState.dlssgMfgMax.value())
-                    {
-                        Config::Instance()->FGDLSSGOverrideInterpolationCount.set_volatile_value(
-                            optiState.dlssgMfgMax.value());
-                    }
+                    Config::Instance()->FGDLSSGOverrideInterpolationCount.set_volatile_value(
+                        optiState.dlssgMfgMax.value());
                 }
             }
         }
@@ -2709,6 +2950,8 @@ void* StreamlineHooks::hkdlssg_slGetPluginFunction(PFN_slGetPluginFunction origi
     if (strcmp(functionName, "slDLSSGSetOptions") == 0)
     {
         o_slDLSSGSetOptions = (decltype(&slDLSSGSetOptions)) original(functionName);
+        // Keep the pair from the plugin in use, the fallback below can hold a superseded one
+        o_slDLSSGGetState = (decltype(&slDLSSGGetState)) original("slDLSSGGetState");
 
         // Give steam overlay the original as it seems to be hooking it
         auto steamOverlay = KernelBaseProxy::GetModuleHandleA_()("gameoverlayrenderer64.dll");
@@ -2724,6 +2967,7 @@ void* StreamlineHooks::hkdlssg_slGetPluginFunction(PFN_slGetPluginFunction origi
     if (strcmp(functionName, "slDLSSGGetState") == 0)
     {
         o_slDLSSGGetState = (decltype(&slDLSSGGetState)) original(functionName);
+        o_slDLSSGSetOptions = (decltype(&slDLSSGSetOptions)) original("slDLSSGSetOptions");
 
         // Give steam overlay the original as it seems to be hooking it
         auto steamOverlay = KernelBaseProxy::GetModuleHandleA_()("gameoverlayrenderer64.dll");
@@ -3060,46 +3304,178 @@ void StreamlineHooks::updateForceReflex()
 
 void StreamlineHooks::updateDlssgOptions()
 {
-    if (o_slDLSSGSetOptions)
+    if (!o_slDLSSGSetOptions)
+        return;
+
+    LOG_FUNC();
+
+    // If the game already calls slDLSSGSetOptions every frame (e.g. Cyberpunk 2077),
+    // defer to the game's own frame hook instead of racing inside Present/ImGui.
+    const double nowMs = Util::MillisecondsNow();
+    const double lastGameMs = s_lastGameDlssgSetMs.load(std::memory_order_relaxed);
+    const bool gameCallsPerFrame =
+        s_gameDlssgSetHits.load(std::memory_order_relaxed) >= 3 && lastGameMs > 0.0 && (nowMs - lastGameMs) < 250.0;
+
+    if (gameCallsPerFrame)
     {
-        LOG_FUNC();
-        hkslDLSSGSetOptions(lastDlssgViewport, lastDlssgOptions);
+        // Let the game's next per-frame hkslDLSSGSetOptions call detect mode / multiplier transitions
+        // via liveTransitionNeedsFlush without spuriously pulsing eOff on target-FPS slider drags.
+        return;
+    }
+
+    s_dlssgResetUntilMs.store(0.0, std::memory_order_release);
+    s_dlssgResetFramesLeft.store(0, std::memory_order_release);
+    s_pendingDeferredDlssgApply.store(false, std::memory_order_release);
+    sl::ViewportHandle viewportCopy {};
+    sl::DLSSGOptions optionsCopy {};
+    {
+        std::scoped_lock lock(lastDlssgOptionsMutex);
+        viewportCopy = lastDlssgViewport;
+        optionsCopy = lastDlssgOptions;
+    }
+    t_inUpdateDlssgOptions = true;
+    hkslDLSSGSetOptions(viewportCopy, optionsCopy);
+    t_inUpdateDlssgOptions = false;
+}
+
+void StreamlineHooks::tickDeferredDlssgApply()
+{
+    if (!s_pendingDeferredDlssgApply.load(std::memory_order_acquire) || !o_slDLSSGSetOptions)
+        return;
+
+    if (Nvngx_FG::IsHotSwapPending())
+        return;
+
+    const double nowMs = Util::MillisecondsNow();
+    const int framesLeft = s_dlssgResetFramesLeft.load(std::memory_order_acquire);
+    const double lastResetMs = s_dlssgResetLastFrameMs.load(std::memory_order_relaxed);
+    if (lastResetMs <= 0.0 || (nowMs - lastResetMs) >= 4.0)
+    {
+        s_dlssgResetLastFrameMs.store(nowMs, std::memory_order_relaxed);
+        if (framesLeft > 0)
+            s_dlssgResetFramesLeft.store(framesLeft - 1, std::memory_order_release);
+    }
+
+    if (nowMs >= s_dlssgResetUntilMs.load(std::memory_order_acquire) &&
+        s_dlssgResetFramesLeft.load(std::memory_order_acquire) <= 0)
+    {
+        if (s_pendingDeferredDlssgApply.exchange(false, std::memory_order_acq_rel))
+        {
+            sl::ViewportHandle viewportCopy {};
+            sl::DLSSGOptions optionsCopy {};
+            {
+                std::scoped_lock lock(lastDlssgOptionsMutex);
+                viewportCopy = lastDlssgViewport;
+                optionsCopy = lastDlssgOptions;
+            }
+            t_inUpdateDlssgOptions = true;
+            hkslDLSSGSetOptions(viewportCopy, optionsCopy);
+            t_inUpdateDlssgOptions = false;
+        }
+    }
+}
+
+void StreamlineHooks::requestDlssgHotSwapFlush()
+{
+    if (!o_slDLSSGSetOptions)
+        return;
+
+    const double nowMs = Util::MillisecondsNow();
+    ArmDlssgCleanReset(nowMs);
+
+    const double lastGameMs = s_lastGameDlssgSetMs.load(std::memory_order_relaxed);
+    const bool gameCallsPerFrame =
+        s_gameDlssgSetHits.load(std::memory_order_relaxed) >= 3 && lastGameMs > 0.0 && (nowMs - lastGameMs) < 250.0;
+
+    if (!gameCallsPerFrame)
+    {
+        sl::ViewportHandle viewportCopy {};
+        sl::DLSSGOptions optionsCopy {};
+        {
+            std::scoped_lock lock(lastDlssgOptionsMutex);
+            viewportCopy = lastDlssgViewport;
+            optionsCopy = lastDlssgOptions;
+        }
+        // Emit eOff immediately so games that only call slDLSSGSetOptions on menu changes pause DLSS-G right away.
+        s_pendingDeferredDlssgApply.store(true, std::memory_order_release);
+        t_inUpdateDlssgOptions = true;
+        hkslDLSSGSetOptions(viewportCopy, optionsCopy);
+        t_inUpdateDlssgOptions = false;
+    }
+}
+
+void StreamlineHooks::onDlssgHotSwapCompleted()
+{
+    if (!o_slDLSSGSetOptions)
+        return;
+
+    s_dlssgResetUntilMs.store(0.0, std::memory_order_release);
+    s_dlssgResetFramesLeft.store(0, std::memory_order_release);
+    s_pendingDeferredDlssgApply.store(false, std::memory_order_release);
+
+    const double nowMs = Util::MillisecondsNow();
+    const double lastGameMs = s_lastGameDlssgSetMs.load(std::memory_order_relaxed);
+    const bool gameCallsPerFrame =
+        s_gameDlssgSetHits.load(std::memory_order_relaxed) >= 3 && lastGameMs > 0.0 && (nowMs - lastGameMs) < 250.0;
+
+    if (!gameCallsPerFrame)
+    {
+        sl::ViewportHandle viewportCopy {};
+        sl::DLSSGOptions optionsCopy {};
+        {
+            std::scoped_lock lock(lastDlssgOptionsMutex);
+            viewportCopy = lastDlssgViewport;
+            optionsCopy = lastDlssgOptions;
+        }
+        t_inUpdateDlssgOptions = true;
+        hkslDLSSGSetOptions(viewportCopy, optionsCopy);
+        t_inUpdateDlssgOptions = false;
     }
 }
 
 void StreamlineHooks::RecordGameDlssgOptions(const sl::ViewportHandle& viewport, const sl::DLSSGOptions& options)
 {
-    lastDlssgViewport = viewport;
-    lastDlssgOptions = options;
+    const sl::DLSSGOptions safeOptions = CopyDlssgOptionsSafe(options);
+    {
+        std::scoped_lock lock(lastDlssgOptionsMutex);
+        lastDlssgViewport = viewport;
+        lastDlssgOptions = safeOptions;
+    }
 
     // Only on change - the game re-applies its options every time the settings are touched, and
     // this needs to say what the game asked for, not how often it said it.
     static int lastCount = -1;
     static int lastMode = -1;
 
-    const int count = (int) options.numFramesToGenerate;
-    const int mode = (int) options.mode;
+    const int count = (int) safeOptions.numFramesToGenerate;
+    const int mode = (int) safeOptions.mode;
 
     if (count != lastCount || mode != lastMode)
     {
         lastCount = count;
         lastMode = mode;
 
-        LOG_INFO("Game set DLSSG options: mode {}, numFramesToGenerate {}", magic_enum::enum_name(options.mode), count);
+        LOG_INFO("Game set DLSSG options: mode {}, numFramesToGenerate {}", magic_enum::enum_name(safeOptions.mode), count);
     }
 }
 
 int StreamlineHooks::GameRequestedInterpolationCount()
 {
+    sl::DLSSGOptions optionsCopy {};
+    {
+        std::scoped_lock lock(lastDlssgOptionsMutex);
+        optionsCopy = lastDlssgOptions;
+    }
+
     // lastDlssgOptions holds the game's raw, unmodified options, everything we override goes into a copy
-    const bool dlssgPotentiallyActive = lastDlssgOptions.mode == sl::DLSSGMode::eOn ||
-                                        lastDlssgOptions.mode == sl::DLSSGMode::eAuto ||
-                                        lastDlssgOptions.mode == sl::DLSSGMode::eDynamic;
+    const bool dlssgPotentiallyActive = optionsCopy.mode == sl::DLSSGMode::eOn ||
+                                        optionsCopy.mode == sl::DLSSGMode::eAuto ||
+                                        optionsCopy.mode == sl::DLSSGMode::eDynamic;
 
     if (!dlssgPotentiallyActive)
         return 0;
 
-    return (int) lastDlssgOptions.numFramesToGenerate;
+    return (int) optionsCopy.numFramesToGenerate;
 }
 
 // SL INTERPOSER
@@ -3126,11 +3502,29 @@ void StreamlineHooks::unhookInterposer()
     if (o_slEvaluateFeature)
         DetourDetach(&(PVOID&) o_slEvaluateFeature, hkslEvaluateFeature);
 
-    if (o_slSetTagForFrame)
-    {
-        DetourDetach(&(PVOID&) o_slSetTagForFrame, hkslSetTagForFrame);
-        o_slSetTagForFrame = nullptr;
-    }
+    if (o_slIsFeatureSupported)
+        DetourDetach(&(PVOID&) o_slIsFeatureSupported, hkslIsFeatureSupported);
+
+    if (o_slIsFeatureLoaded)
+        DetourDetach(&(PVOID&) o_slIsFeatureLoaded, hkslIsFeatureLoaded);
+
+    if (o_slGetFeatureRequirements)
+        DetourDetach(&(PVOID&) o_slGetFeatureRequirements, hkslGetFeatureRequirements);
+
+    if (o_slGetFeatureVersion)
+        DetourDetach(&(PVOID&) o_slGetFeatureVersion, hkslGetFeatureVersion);
+
+    if (o_slGetFeatureFunction)
+        DetourDetach(&(PVOID&) o_slGetFeatureFunction, hkslGetFeatureFunction);
+
+    if (o_slSetFeatureLoaded)
+        DetourDetach(&(PVOID&) o_slSetFeatureLoaded, hkslSetFeatureLoaded);
+
+    if (o_slAllocateResources)
+        DetourDetach(&(PVOID&) o_slAllocateResources, hkslAllocateResources);
+
+    if (o_slFreeResources)
+        DetourDetach(&(PVOID&) o_slFreeResources, hkslFreeResources);
 
     if (o_slInit)
         DetourDetach(&(PVOID&) o_slInit, hkslInit);
@@ -3147,11 +3541,6 @@ void StreamlineHooks::unhookInterposer()
     if (o_slEvaluateFeature_sl1)
         DetourDetach(&(PVOID&) o_slEvaluateFeature_sl1, hkslEvaluateFeature_sl1);
 
-    // if (o_logCallback)
-    //     DetourDetach(&(PVOID&) o_logCallback, streamlineLogCallback);
-    // else if (o_logCallback_sl1)
-    //     DetourDetach(&(PVOID&) o_logCallback_sl1, streamlineLogCallback);
-
     auto detourResult = DetourTransactionCommit();
     if (detourResult != NO_ERROR)
     {
@@ -3165,6 +3554,14 @@ void StreamlineHooks::unhookInterposer()
         o_slSetTagForFrame = nullptr;
         o_slEvaluateFeature = nullptr;
         o_slSetConstants = nullptr;
+        o_slIsFeatureSupported = nullptr;
+        o_slIsFeatureLoaded = nullptr;
+        o_slGetFeatureRequirements = nullptr;
+        o_slGetFeatureVersion = nullptr;
+        o_slGetFeatureFunction = nullptr;
+        o_slSetFeatureLoaded = nullptr;
+        o_slAllocateResources = nullptr;
+        o_slFreeResources = nullptr;
         o_slSetTag_sl1 = nullptr;
         o_slSetConstants_interposer_sl1 = nullptr;
         o_slEvaluateFeature_sl1 = nullptr;
@@ -3250,19 +3647,35 @@ void StreamlineHooks::hookInterposer(HMODULE slInterposer)
                 KernelBaseProxy::GetProcAddress_()(slInterposer, "slIsFeatureLoaded"));
             o_slGetFeatureRequirements = reinterpret_cast<decltype(&slGetFeatureRequirements)>(
                 KernelBaseProxy::GetProcAddress_()(slInterposer, "slGetFeatureRequirements"));
-            o_slGetFeatureVersion = reinterpret_cast<decltype(&slGetFeatureVersion)>(
-                KernelBaseProxy::GetProcAddress_()(slInterposer, "slGetFeatureVersion"));
-            o_slGetFeatureFunction = reinterpret_cast<decltype(&slGetFeatureFunction)>(
-                KernelBaseProxy::GetProcAddress_()(slInterposer, "slGetFeatureFunction"));
-            o_slAllocateResources = reinterpret_cast<decltype(&slAllocateResources)>(
-                KernelBaseProxy::GetProcAddress_()(slInterposer, "slAllocateResources"));
-            o_slFreeResources = reinterpret_cast<decltype(&slFreeResources)>(
-                KernelBaseProxy::GetProcAddress_()(slInterposer, "slFreeResources"));
+            o_slGetFeatureVersion = nullptr;
+            o_slGetFeatureFunction = nullptr;
+            o_slSetFeatureLoaded = nullptr;
+            o_slAllocateResources = nullptr;
+            o_slFreeResources = nullptr;
+
+            if (State::Instance().activeFgInput == FGInput::DLSSG)
+            {
+                o_slGetFeatureVersion = reinterpret_cast<decltype(&slGetFeatureVersion)>(
+                    KernelBaseProxy::GetProcAddress_()(slInterposer, "slGetFeatureVersion"));
+                o_slGetFeatureFunction = reinterpret_cast<decltype(&slGetFeatureFunction)>(
+                    KernelBaseProxy::GetProcAddress_()(slInterposer, "slGetFeatureFunction"));
+                o_slSetFeatureLoaded = reinterpret_cast<decltype(&slSetFeatureLoaded)>(
+                    KernelBaseProxy::GetProcAddress_()(slInterposer, "slSetFeatureLoaded"));
+                o_slAllocateResources = reinterpret_cast<decltype(&slAllocateResources)>(
+                    KernelBaseProxy::GetProcAddress_()(slInterposer, "slAllocateResources"));
+                o_slFreeResources = reinterpret_cast<decltype(&slFreeResources)>(
+                    KernelBaseProxy::GetProcAddress_()(slInterposer, "slFreeResources"));
+            }
 
             if (o_slInit != nullptr)
             {
                 LOG_TRACE("Hooking v2");
-                DetourTransactionBegin();
+                LONG beginErr = DetourTransactionBegin();
+                for (int attempt = 0; attempt < 40 && beginErr == ERROR_INVALID_OPERATION; ++attempt)
+                {
+                    Sleep(5);
+                    beginErr = DetourTransactionBegin();
+                }
                 DetourUpdateThread(GetCurrentThread());
 
                 DetourAttach(&(PVOID&) o_slInit, hkslInit);
@@ -3283,17 +3696,19 @@ void StreamlineHooks::hookInterposer(HMODULE slInterposer)
                 if (o_slEvaluateFeature != nullptr)
                     DetourAttach(&(PVOID&) o_slEvaluateFeature, hkslEvaluateFeature);
 
+                // Keep feature support/requirements hooked even when FGInput != DLSSG so
+                // Streamline Ray Reconstruction (sl.dlss_d) stays advertised on AMD GPUs.
+                if (o_slIsFeatureSupported != nullptr)
+                    DetourAttach(&(PVOID&) o_slIsFeatureSupported, hkslIsFeatureSupported);
+
+                if (o_slIsFeatureLoaded != nullptr)
+                    DetourAttach(&(PVOID&) o_slIsFeatureLoaded, hkslIsFeatureLoaded);
+
+                if (o_slGetFeatureRequirements != nullptr)
+                    DetourAttach(&(PVOID&) o_slGetFeatureRequirements, hkslGetFeatureRequirements);
+
                 if (State::Instance().activeFgInput == FGInput::DLSSG)
                 {
-                    if (o_slIsFeatureSupported != nullptr)
-                        DetourAttach(&(PVOID&) o_slIsFeatureSupported, hkslIsFeatureSupported);
-
-                    if (o_slIsFeatureLoaded != nullptr)
-                        DetourAttach(&(PVOID&) o_slIsFeatureLoaded, hkslIsFeatureLoaded);
-
-                    if (o_slGetFeatureRequirements != nullptr)
-                        DetourAttach(&(PVOID&) o_slGetFeatureRequirements, hkslGetFeatureRequirements);
-
                     if (o_slGetFeatureVersion != nullptr)
                         DetourAttach(&(PVOID&) o_slGetFeatureVersion, hkslGetFeatureVersion);
 
@@ -3333,6 +3748,8 @@ void StreamlineHooks::hookInterposer(HMODULE slInterposer)
                     o_slGetFeatureRequirements = nullptr;
                     o_slGetFeatureVersion = nullptr;
                     o_slGetFeatureFunction = nullptr;
+                    o_slSetFeatureLoaded = nullptr;
+                    o_slFreeResources = nullptr;
                 }
             }
 

@@ -166,8 +166,8 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_VULKAN_Init_Ext2(
     State::Instance().NVNGX_ApplicationId = InApplicationId;
     State::Instance().NVNGX_ApplicationDataPath = std::wstring(InApplicationDataPath);
     State::Instance().NVNGX_Version = InSDKVersion;
-    State::Instance().NVNGX_FeatureInfo = &localFeatureInfo;
-    State::Instance().NVNGX_Version = InSDKVersion;
+    State::Instance().NVNGX_FeatureInfoStorage = localFeatureInfo;
+    State::Instance().NVNGX_FeatureInfo = &State::Instance().NVNGX_FeatureInfoStorage;
 
     if (Config::Instance()->DLSSEnabled.value_or_default() && !_skipInit)
     {
@@ -292,12 +292,9 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_VULKAN_Init_Ext(unsigned long long InAp
         }
     }
 
-    Nvngx_FG::VULKAN_Init_Ext(InApplicationId, InApplicationDataPath, InInstance, InPD, InDevice, InSDKVersion,
-                              &localFeatureInfo);
-
     ScopedInitVk scopedInit {};
     return NVSDK_NGX_VULKAN_Init_Ext2(InApplicationId, InApplicationDataPath, InInstance, InPD, InDevice,
-                                      vkGetInstanceProcAddr, vkGetDeviceProcAddr, InSDKVersion, InFeatureInfo);
+                                      vkGetInstanceProcAddr, vkGetDeviceProcAddr, InSDKVersion, &localFeatureInfo);
 }
 
 NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_VULKAN_Init_ProjectID_Ext(
@@ -386,12 +383,9 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_VULKAN_Init(unsigned long long InApplic
         }
     }
 
-    Nvngx_FG::VULKAN_Init(InApplicationId, InApplicationDataPath, InInstance, InPD, InDevice, InGIPA, InGDPA,
-                          &localFeatureInfo, InSDKVersion);
-
     ScopedInitVk scopedInit {};
     return NVSDK_NGX_VULKAN_Init_Ext2(InApplicationId, InApplicationDataPath, InInstance, InPD, InDevice, InGIPA,
-                                      InGDPA, InSDKVersion, InFeatureInfo);
+                                      InGDPA, InSDKVersion, &localFeatureInfo);
 }
 
 NVSDK_NGX_API NVSDK_NGX_Result
@@ -710,13 +704,14 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_VULKAN_GetFeatureRequirements(
         LOG_INFO("OpenRR Vulkan: Ray Reconstruction not offered: {}", why);
     }
 
+    NVSDK_NGX_FeatureRequirement localSupported {};
+    if (OutSupported == nullptr)
+        OutSupported = &localSupported;
+
     if (FeatureDiscoveryInfo->FeatureID == NVSDK_NGX_Feature_SuperSampling ||
         (State::Instance().activeFgInput == FGInput::NvngxFG && Nvngx_FG::isVulkanAvailable() &&
          FeatureDiscoveryInfo->FeatureID == NVSDK_NGX_Feature_FrameGeneration))
     {
-        if (OutSupported == nullptr)
-            OutSupported = new NVSDK_NGX_FeatureRequirement();
-
         OutSupported->FeatureSupported = NVSDK_NGX_FeatureSupportResult_Supported;
         OutSupported->MinHWArchitecture = 0;
 
@@ -728,7 +723,7 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_VULKAN_GetFeatureRequirements(
     if (Config::Instance()->DLSSEnabled.value_or_default() && NVNGXProxy::NVNGXModule() == nullptr)
         NVNGXProxy::InitNVNGX();
 
-    if (Config::Instance()->DLSSEnabled.value_or_default() && NVNGXProxy::D3D12_GetFeatureRequirements() != nullptr)
+    if (Config::Instance()->DLSSEnabled.value_or_default() && NVNGXProxy::VULKAN_GetFeatureRequirements() != nullptr)
     {
         LOG_DEBUG("calling NVNGXProxy::VULKAN_GetFeatureRequirements");
         auto result = NVNGXProxy::VULKAN_GetFeatureRequirements()(VulkanInstance, PhysicalDevice, FeatureDiscoveryInfo,
@@ -1081,7 +1076,7 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_VULKAN_EvaluateFeature(VkCommandBuffer 
         state.dlssgDetectedInterpolationCount = 0;
     }
 
-    if (VkContexts[handleId].feature == nullptr) // prevent source api name flicker when dlssg is active
+    if (auto vkIt = VkContexts.find(handleId); vkIt == VkContexts.end() || vkIt->second.feature == nullptr)
         state.setInputApiName = state.currentInputApiName;
 
     const auto targetApiName =
@@ -1238,9 +1233,26 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_VULKAN_Shutdown1(VkDevice InDevice)
         NVNGXProxy::SetVulkanInited(false);
     }
 
-    Nvngx_FG::VULKAN_Shutdown1(InDevice);
+    if (State::Instance().activeFgNvngx != FGNvngxReplacement::None)
+        Nvngx_FG::VULKAN_Shutdown1(InDevice);
 
+    // Clear remaining Vulkan contexts without double-calling Nvngx_FG::VULKAN_Shutdown()
+    if (!VkContexts.empty())
+    {
+        for (auto const& [key, val] : VkContexts)
+        {
+            if (val.feature)
+            {
+                NVSDK_NGX_Handle handle { key };
+                NVSDK_NGX_VULKAN_ReleaseFeature(&handle);
+            }
+        }
+        VkContexts.clear();
+    }
+
+    State::Instance().currentFeature = nullptr;
+    State::Instance().nvngxVkInited = false;
     shutdown = false;
 
-    return NVSDK_NGX_VULKAN_Shutdown();
+    return NVSDK_NGX_Result_Success;
 }

@@ -30,8 +30,17 @@ bool HostD3d12Supported(const LUID* luid = nullptr);
 // NeuralHubFgInstalled() without the GPU check, for DllMain: identifying the GPU makes a DXGI factory, which inside
 // DLL_PROCESS_ATTACH stopped Phantom Blade Zero from starting (0xc0000142).
 bool NeuralHubFgFilesInstalled();
+// Pure on-disk presence check (0.8.0 host + nvngx_dlssg.dll), independent of the current session's FGOutput,
+// HostComputeBackend or NrBackend, so the menu can offer switching to NeuralHub DLSS-FG for the next restart.
+bool NeuralHubFgFilesOnDisk();
 // The armed host found an nvngx_dlssg.dll, or NeuralHubFgInstalled(): DLSS-FG is offered on AMD.
 bool NeuralHubFgServed();
+// Detected NeuralHub host version ("0.9.0", "0.8.0", or nullptr if not present/host-capable).
+const char* NeuralHubBuildVersion();
+// True when NeuralHub host >= 0.9.0 (supports Dynamic MFG + up to 6x MFG + Preset C Lite + native D3D12 NR).
+bool NeuralHubSupportsDmfg();
+// True when NeuralHub host >= 0.9.0 (runs NR and DLSS-FG simultaneously on D3D12 without HIP).
+bool NeuralHubSupportsNativeD3d12Nr();
 // [DlssNr] HostComputeBackend=HIP: the 0.8.0 host stays on HIP for danielblnc's NR, and its DLSS-FG (D3D12 only) is off.
 bool HostKeptOnHip();
 // OptiScaler's library folder ([Libraries] OptiDllPath, OptiScaler\ beside this DLL by default). NVIDIA's

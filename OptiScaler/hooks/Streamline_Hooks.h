@@ -276,6 +276,7 @@ class StreamlineHooks
 
     static void updateForceReflex();
     static void updateDlssgOptions();
+    static void tickDeferredDlssgApply();
 
     static void unhookInterposer();
     static void hookInterposer(HMODULE slInterposer);
@@ -365,6 +366,9 @@ class StreamlineHooks
     static sl::Result dummy_slDLSSGGetState(const sl::ViewportHandle& viewport, sl::DLSSGState& state,
                                             const sl::DLSSGOptions* options);
     static sl::Result dummy_slDLSSGSetOptions(const sl::ViewportHandle& viewport, const sl::DLSSGOptions& options);
+
+    static void requestDlssgHotSwapFlush();
+    static void onDlssgHotSwapCompleted();
 
   private:
     enum class SlPlugin : size_t
@@ -508,6 +512,7 @@ class StreamlineHooks
     inline static PFN_slGetPluginJSONConfig_sl1 o_dlssg_slGetPluginJSONConfig_sl1 = nullptr;
     inline static decltype(&slDLSSGSetOptions) o_slDLSSGSetOptions = nullptr;
     inline static decltype(&slDLSSGGetState) o_slDLSSGGetState = nullptr;
+    inline static std::mutex lastDlssgOptionsMutex {};
     static inline sl::ViewportHandle lastDlssgViewport {}; // For updating options when we change them
     static inline sl::DLSSGOptions lastDlssgOptions {};
 

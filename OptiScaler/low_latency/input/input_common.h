@@ -100,6 +100,8 @@ class InputCommon
 
     // The game's DLSS-FG served by NeuralHub at 3X and up, or Dynamic
     static bool neuralhub_multi_frame();
+    // Any game/NVNGX DLSS-FG at 3X+ or Dynamic MFG (incompatible with AMD AntiLag 2 frame-type tagging)
+    static bool dlssg_multi_frame();
 
     inline static flag_set<LowLatencyInput> avaliableInputs {};
     inline static LowLatencyInput activeInput = LowLatencyInput::None;

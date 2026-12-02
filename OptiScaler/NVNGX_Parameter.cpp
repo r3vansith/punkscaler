@@ -408,6 +408,70 @@ std::vector<NGXPointerParameter> NVNGX_Parameters::enumeratePointerParameters() 
     return parameters;
 }
 
+void NVNGX_Parameters::CopyFrom(const NVNGX_Parameters& src)
+{
+    if (this == &src)
+        return;
+
+    std::scoped_lock lock(m_mutex, src.m_mutex);
+    Api = src.Api;
+    m_values = src.m_values;
+}
+
+std::unique_ptr<NVNGX_Parameters> CloneNGXParameters(NVSDK_NGX_Parameter* src, API api)
+{
+    auto clone = std::make_unique<NVNGX_Parameters>(api, false);
+    if (src == nullptr)
+        return clone;
+
+    uint32_t allocType = NGX_AllocTypes::Unknown;
+    if (src->Get(NGX_AllocTypes::AllocKey.data(), &allocType) == NVSDK_NGX_Result_Success &&
+        (allocType == NGX_AllocTypes::InternDynamic || allocType == NGX_AllocTypes::InternPersistent))
+    {
+        clone->CopyFrom(*static_cast<const NVNGX_Parameters*>(src));
+        clone->Set(NGX_AllocTypes::AllocKey.data(), NGX_AllocTypes::InternDynamic);
+        return clone;
+    }
+
+    // Fallback for external/native NGX parameter tables: copy all known DLSSG feature creation keys.
+    static constexpr const char* kUintKeys[] = {
+        "Width",
+        "Height",
+        "CreationNodeMask",
+        "VisibilityNodeMask",
+        "DLSSG.Width",
+        "DLSSG.Height",
+        "DLSSG.BackbufferFormat",
+        "DLSSG.MustKeepPreviousInputs",
+        "DLSSG.EnableInterp",
+        "DLSSG.DynamicResolution",
+        "DLSSG.MultiFrameCount",
+        "DLSSG.MultiFrameCountMax",
+        "DLSSG.DynamicMFG",
+        "DLSSG.InternalWidth",
+        "DLSSG.InternalHeight",
+        "DLSSG.ColorBuffersHDR",
+        "DLSSG.DepthInverted",
+        "DLSSG.MvecDilated",
+        "DLSSG.MvecJittered",
+        "DLSSG.CameraMotionIncluded",
+        "DLSSG.MenuDetectionEnabled",
+        "DLSSG.FullscreenMode",
+        "DLSSG.UserInterfaceRecompositionEnabled",
+        "DLSSG.BackbufferSubrectWidth",
+        "DLSSG.BackbufferSubrectHeight",
+    };
+
+    for (const char* key : kUintKeys)
+    {
+        unsigned int uval = 0;
+        if (src->Get(key, &uval) == NVSDK_NGX_Result_Success)
+            clone->Set(key, uval);
+    }
+
+    return clone;
+}
+
 template <typename T> void NVNGX_Parameters::setT(const char* key, T& value)
 {
     const std::lock_guard<std::mutex> lock(m_mutex);
@@ -939,11 +1003,13 @@ void InitNGXParameters(NVSDK_NGX_Parameter* InParams, API api)
             }
         }
 
-        // NeuralHub's DLSS-FG generates up to its own ceiling ([DLSS-FG] MaxMultiplier, Auto 3: 4x); 1 until the
-        // host is armed
+        // NeuralHub's DLSS-FG generates up to its own ceiling ([DLSS-FG] MaxMultiplier: 0.9.0 up to 5 (6x),
+        // 0.8.0 up to 3 (4x)); if queried before host arming finishes, report the installed build's ceiling.
         else if (neuralHubFg)
         {
-            countMax = std::max(1u, AmdPreSr::NgxFgMultiFrameCountMax());
+            const unsigned int liveMax = AmdPreSr::NgxFgMultiFrameCountMax();
+            const unsigned int fallbackMax = DlssNr::AmdBridge::NeuralHubSupportsDmfg() ? 5u : 3u;
+            countMax = liveMax > 0 ? liveMax : fallbackMax;
         }
         else
             InParams->Get("DLSSG.MultiFrameCountMax", &countMax);

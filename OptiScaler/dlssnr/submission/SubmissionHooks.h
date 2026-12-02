@@ -6,6 +6,11 @@
 #include <intrin.h>
 #include <mutex>
 
+namespace OpenNrRr
+{
+void NotifyD3d12ListReset(void* cmdList, void* allocator) noexcept;
+} // namespace OpenNrRr
+
 // G1 Create/Execute wrap for lmxxf submission.
 // Default: disarmed. Product must not call Arm until G1/P3 gates.
 // Harness arms on a test device/queue, then uses ordinary CreateCommandList /
@@ -201,11 +206,18 @@ inline HRESULT WINAPI hkCreateCommandList(ID3D12Device* device, UINT nodeMask, D
     // Opt-in only for proxy-original/split-original until real-game boundary validation.
     if (!IsArmed() || !ShouldWrapCreate(_ReturnAddress()) || !g_wrapOpenLists.load(std::memory_order_acquire) ||
         g_suppressProxyWrap || type != D3D12_COMMAND_LIST_TYPE_DIRECT || !out)
-        return o_CreateCommandList(device, nodeMask, type, alloc, initial, riid, out);
+    {
+        const HRESULT hr = o_CreateCommandList(device, nodeMask, type, alloc, initial, riid, out);
+        if (SUCCEEDED(hr) && out && *out && alloc && type == D3D12_COMMAND_LIST_TYPE_DIRECT)
+            OpenNrRr::NotifyD3d12ListReset(*out, alloc);
+        return hr;
+    }
     ID3D12GraphicsCommandList* real = nullptr;
     const HRESULT hr = o_CreateCommandList(device, nodeMask, type, alloc, initial, IID_PPV_ARGS(&real));
     if (FAILED(hr))
         return hr;
+    if (alloc != nullptr)
+        OpenNrRr::NotifyD3d12ListReset(real, alloc);
     const HRESULT wrap = WrapNewList(device, alloc, real, riid, out, initial);
     real->Release();
     if (FAILED(wrap))

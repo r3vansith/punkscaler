@@ -170,7 +170,20 @@ void Amdxc64Hooks::Init()
         if (o_AmdExtD3DCreateInterface != nullptr)
         {
             LOG_DEBUG("Hooking AmdExtD3DCreateInterface");
-            DetourTransactionBegin();
+            LONG beginRes = ERROR_INVALID_OPERATION;
+            for (int attempt = 0; attempt < 40; ++attempt)
+            {
+                beginRes = DetourTransactionBegin();
+                if (beginRes == NO_ERROR)
+                    break;
+                Sleep(1);
+            }
+            if (beginRes != NO_ERROR)
+            {
+                LOG_ERROR("Failed to begin detour transaction: {:X}", beginRes);
+                o_AmdExtD3DCreateInterface = nullptr;
+                return;
+            }
             DetourUpdateThread(GetCurrentThread());
             DetourAttach(&(PVOID&) o_AmdExtD3DCreateInterface, hkAmdExtD3DCreateInterface);
 
@@ -270,11 +283,30 @@ void Amdxc64Hooks::HookFactory(IAmdExtD3DFactory* factory)
     if (o_FactoryCreateInterface != nullptr)
         return;
 
+    static std::mutex s_factoryMutex;
+    std::scoped_lock lock(s_factoryMutex);
+    if (o_FactoryCreateInterface != nullptr)
+        return;
+
     auto vtable = *(void***) factory;
-    o_FactoryCreateInterface = (PFN_AmdExtD3DFactory_CreateInterface) vtable[3];
+    auto target = (PFN_AmdExtD3DFactory_CreateInterface) vtable[3];
 
     LOG_DEBUG("Hooking IAmdExtD3DFactory::CreateInterface");
-    DetourTransactionBegin();
+    LONG beginRes = ERROR_INVALID_OPERATION;
+    for (int attempt = 0; attempt < 40; ++attempt)
+    {
+        beginRes = DetourTransactionBegin();
+        if (beginRes == NO_ERROR)
+            break;
+        Sleep(1);
+    }
+    if (beginRes != NO_ERROR)
+    {
+        LOG_ERROR("Failed to begin detour transaction (HookFactory): {:X}", beginRes);
+        return;
+    }
+
+    o_FactoryCreateInterface = target;
     DetourUpdateThread(GetCurrentThread());
     DetourAttach(&(PVOID&) o_FactoryCreateInterface, hkFactoryCreateInterface);
 
@@ -291,13 +323,32 @@ void Amdxc64Hooks::HookFlipMeter(IAmdExtFlipMeter* flipMeter)
     if (o_FlipMeterSetConfig != nullptr)
         return;
 
+    static std::mutex s_flipMeterMutex;
+    std::scoped_lock lock(s_flipMeterMutex);
+    if (o_FlipMeterSetConfig != nullptr)
+        return;
+
     auto vtable = *(void***) flipMeter;
+
+    LOG_DEBUG("Hooking IAmdExtFlipMeter");
+    LONG beginRes = ERROR_INVALID_OPERATION;
+    for (int attempt = 0; attempt < 40; ++attempt)
+    {
+        beginRes = DetourTransactionBegin();
+        if (beginRes == NO_ERROR)
+            break;
+        Sleep(1);
+    }
+    if (beginRes != NO_ERROR)
+    {
+        LOG_ERROR("Failed to begin detour transaction (HookFlipMeter): {:X}", beginRes);
+        return;
+    }
+
     o_FlipMeterRelease = (PFN_AmdExtFlipMeter_Release) vtable[2];
     o_FlipMeterSetConfig = (PFN_AmdExtFlipMeter_Config) vtable[4];
     o_FlipMeterGetConfig = (PFN_AmdExtFlipMeter_Config) vtable[5];
 
-    LOG_DEBUG("Hooking IAmdExtFlipMeter");
-    DetourTransactionBegin();
     DetourUpdateThread(GetCurrentThread());
     DetourAttach(&(PVOID&) o_FlipMeterRelease, hkFlipMeterRelease);
     DetourAttach(&(PVOID&) o_FlipMeterSetConfig, hkFlipMeterSetConfig);

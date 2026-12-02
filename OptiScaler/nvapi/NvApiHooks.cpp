@@ -10,6 +10,9 @@
 #include <detours/detours.h>
 #include <misc/IdentifyGpu.h>
 #include <low_latency/input/input_reflex.h>
+#include <mutex>
+
+static std::mutex s_nvapiHookMutex;
 
 // #define LOG_ALL_DRS_GET_CALLS
 
@@ -317,6 +320,8 @@ void* __stdcall NvApiHooks::hkNvAPI_QueryInterface(unsigned int InterfaceId)
 // Requires HMODULE to make sure nvapi is loaded before calling this function
 void NvApiHooks::Hook(HMODULE nvapiModule)
 {
+    std::lock_guard<std::mutex> lock(s_nvapiHookMutex);
+
     if (o_NvAPI_QueryInterface != nullptr)
         return;
 
@@ -328,19 +333,36 @@ void NvApiHooks::Hook(HMODULE nvapiModule)
 
     LOG_DEBUG("Trying to hook NvApi");
 
-    o_NvAPI_QueryInterface =
-        (PFN_NvApi_QueryInterface) KernelBaseProxy::GetProcAddress_()(nvapiModule, "nvapi_QueryInterface");
+    auto pfn = (PFN_NvApi_QueryInterface) KernelBaseProxy::GetProcAddress_()(nvapiModule, "nvapi_QueryInterface");
 
-    LOG_DEBUG("OriginalNvAPI_QueryInterface = {0:X}", (unsigned long long) o_NvAPI_QueryInterface);
+    LOG_DEBUG("OriginalNvAPI_QueryInterface = {0:X}", (unsigned long long) pfn);
 
-    if (o_NvAPI_QueryInterface != nullptr)
+    if (pfn != nullptr)
     {
         LOG_INFO("NvAPI_QueryInterface found, hooking!");
 
-        DetourTransactionBegin();
-        DetourUpdateThread(GetCurrentThread());
-        DetourAttach(&(PVOID&) o_NvAPI_QueryInterface, hkNvAPI_QueryInterface);
-        auto detourResult = DetourTransactionCommit();
+        LONG detourResult = ERROR_INVALID_OPERATION;
+        for (int attempt = 0; attempt < 40; ++attempt)
+        {
+            if (DetourTransactionBegin() != NO_ERROR)
+            {
+                Sleep(1);
+                continue;
+            }
+            DetourUpdateThread(GetCurrentThread());
+            auto target = pfn;
+            DetourAttach(&(PVOID&) target, hkNvAPI_QueryInterface);
+            detourResult = DetourTransactionCommit();
+            if (detourResult == NO_ERROR)
+            {
+                o_NvAPI_QueryInterface = target;
+                break;
+            }
+            if (detourResult != ERROR_INVALID_OPERATION)
+                break;
+            Sleep(1);
+        }
+
         if (detourResult != NO_ERROR)
         {
             LOG_ERROR("Failed to hook NvAPI_QueryInterface: {:X}", detourResult);
@@ -351,13 +373,27 @@ void NvApiHooks::Hook(HMODULE nvapiModule)
 
 void NvApiHooks::Unhook()
 {
-    DetourTransactionBegin();
-    DetourUpdateThread(GetCurrentThread());
+    std::lock_guard<std::mutex> lock(s_nvapiHookMutex);
 
-    if (o_NvAPI_QueryInterface != nullptr)
+    if (o_NvAPI_QueryInterface == nullptr)
+        return;
+
+    LONG detourResult = ERROR_INVALID_OPERATION;
+    for (int attempt = 0; attempt < 40; ++attempt)
+    {
+        if (DetourTransactionBegin() != NO_ERROR)
+        {
+            Sleep(1);
+            continue;
+        }
+        DetourUpdateThread(GetCurrentThread());
         DetourDetach(&(PVOID&) o_NvAPI_QueryInterface, hkNvAPI_QueryInterface);
+        detourResult = DetourTransactionCommit();
+        if (detourResult == NO_ERROR || detourResult != ERROR_INVALID_OPERATION)
+            break;
+        Sleep(1);
+    }
 
-    auto detourResult = DetourTransactionCommit();
     if (detourResult != NO_ERROR)
     {
         LOG_ERROR("Failed to unhook NvAPI_QueryInterface: {:X}", detourResult);

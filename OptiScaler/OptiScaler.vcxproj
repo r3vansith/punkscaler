@@ -87,7 +87,7 @@
       <LanguageStandard>stdcpplatest</LanguageStandard>
       <PrecompiledHeader>Use</PrecompiledHeader>
       <PrecompiledHeaderOutputFile>$(IntDir)$(TargetName).pch</PrecompiledHeaderOutputFile>
-      <AdditionalOptions>/w34996 %(AdditionalOptions)</AdditionalOptions>
+      <AdditionalOptions>/utf-8 /w34996 %(AdditionalOptions)</AdditionalOptions>
     </ClCompile>
     <Link>
       <SubSystem>Windows</SubSystem>
@@ -122,7 +122,7 @@
       <LanguageStandard>stdcpplatest</LanguageStandard>
       <PrecompiledHeader>Use</PrecompiledHeader>
       <FavorSizeOrSpeed>Speed</FavorSizeOrSpeed>
-      <AdditionalOptions>/w34996 %(AdditionalOptions)</AdditionalOptions>
+      <AdditionalOptions>/utf-8 /w34996 %(AdditionalOptions)</AdditionalOptions>
     </ClCompile>
     <Link>
       <SubSystem>Windows</SubSystem>
@@ -177,7 +177,7 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
       <PrecompiledHeader>Use</PrecompiledHeader>
       <FavorSizeOrSpeed>Speed</FavorSizeOrSpeed>
       <MultiProcessorCompilation>true</MultiProcessorCompilation>
-      <AdditionalOptions>/w34996 %(AdditionalOptions)</AdditionalOptions>
+      <AdditionalOptions>/utf-8 /w34996 %(AdditionalOptions)</AdditionalOptions>
     </ClCompile>
     <Link>
       <SubSystem>Windows</SubSystem>
@@ -324,6 +324,9 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
     <ClInclude Include="upscalers\fsr31\FSRDFeature_Dx12.h" />
     <ClInclude Include="upscalers\opennr_rr\opennr_rr_api.h" />
     <ClInclude Include="upscalers\opennr_rr\OpenNrRrFeature_Dx12.h" />
+    <ClInclude Include="upscalers\opensr\opensr_api.h" />
+    <ClInclude Include="upscalers\opensr\OpenSrFeature_Dx12.h" />
+    <ClInclude Include="upscalers\wronggpu_rr\WrongGpuRrBridge.h" />
     <ClInclude Include="upscalers\opennr_rr\OpenNrRrOutputNr.h" />
     <ClInclude Include="upscalers\opennr_rr\OpenNrRrFeature_Vk.h" />
     <ClInclude Include="framegen\reprojection\Reprojection_Dx12.h" />
@@ -332,7 +335,14 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
     <ClInclude Include="menu\input\input_system.h" />
     <ClInclude Include="menu\input\input_system_internal.h" />
     <ClInclude Include="framegen\nvngx\Nvngx_FFX.h" />
+    <ClInclude Include="framegen\nvngx\Nvngx_OpenFG.h" />
+    <ClInclude Include="framegen\openfg\openfg_api.h" />
+    <ClInclude Include="framegen\openfg\OpenFG_Bridge.h" />
+    <ClInclude Include="framegen\openfg\OpenFG_Pacer.h" />
+    <ClInclude Include="framegen\openfg\OpenFG_StallWatch.h" />
+    <ClInclude Include="framegen\openfg\OpenFG_VkMulti.h" />
     <ClInclude Include="framegen\nvngx\Nvngx_Nukems.h" />
+    <ClInclude Include="framegen\nvngx\Nvngx_Custom.h" />
     <ClInclude Include="framegen\nvngx\Nvngx_DllProxy.h" />
     <ClInclude Include="framegen\nvngx\Nvngx_Arturs.h" />
     <ClInclude Include="shaders\hudless_compare_compute\HCC_Common.h" />
@@ -360,6 +370,22 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
     <ClInclude Include="shaders\menu_blur\precompile\MenuBlur_Shader.h" />
     <ClInclude Include="shaders\magnifier\Magnifier_Vk.h" />
     <ClInclude Include="shaders\magnifier\precompile\Magnifier_Shader_Vk.h" />
+    <ClInclude Include="shaders\rcas\precompile\baba_neural_sharpen_Shader.h" />
+    <ClInclude Include="shaders\rcas\precompile\baba_neural_sharpen_Shader_Dx11.h" />
+    <ClInclude Include="shaders\rcas\precompile\baba_neural_sharpen_Shader_Vk.h" />
+    <ClInclude Include="shaders\rcas\precompile\opti_sharpen_fp32_natural_Shader.h" />
+    <ClInclude Include="shaders\rcas\precompile\opti_sharpen_fp32_natural_Shader_Dx11.h" />
+    <ClInclude Include="shaders\rcas\precompile\opti_sharpen_fp32_natural_Shader_Vk.h" />
+    <ClInclude Include="shaders\rcas\precompile\opti_sharpen_fp32_crisp_Shader.h" />
+    <ClInclude Include="shaders\rcas\precompile\opti_sharpen_fp32_crisp_Shader_Dx11.h" />
+    <ClInclude Include="shaders\rcas\precompile\opti_sharpen_fp32_crisp_Shader_Vk.h" />
+    <ClInclude Include="shaders\rcas\precompile\opti_sharpen_fp16p_natural_Shader.h" />
+    <ClInclude Include="shaders\rcas\precompile\opti_sharpen_fp16p_natural_Shader_Vk.h" />
+    <ClInclude Include="shaders\rcas\precompile\opti_sharpen_fp16p_crisp_Shader.h" />
+    <ClInclude Include="shaders\rcas\precompile\opti_sharpen_fp16p_crisp_Shader_Vk.h" />
+    <ClInclude Include="shaders\rcas\shaders\BABA_NEURAL_Shader.h" />
+    <ClInclude Include="shaders\rcas\shaders\OPTI_SHARPEN_FP32_Shader.h" />
+    <ClInclude Include="shaders\rcas\shaders\OPTI_SHARPEN_FP16P_Shader.h" />
     <ClInclude Include="shaders\rcas\precompile\da_das_sharpen_Shader.h" />
     <ClInclude Include="shaders\rcas\precompile\da_das_sharpen_Shader_Dx11.h" />
     <ClInclude Include="shaders\rcas\precompile\da_das_sharpen_Shader_Vk.h" />
@@ -584,6 +610,15 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
     <ClInclude Include="dllmain.h" />
     <ClInclude Include="menu\menu_dx_base.h" />
     <ClInclude Include="menu\menu_common.h" />
+    <ClInclude Include="menu\punkscaler\fonts\inter_medium_tnum.h" />
+    <ClInclude Include="menu\punkscaler\fonts\inter_regular_tnum.h" />
+    <ClInclude Include="menu\punkscaler\fonts\inter_semibold_tnum.h" />
+    <ClInclude Include="menu\punkscaler\punk_fg_bench.h" />
+    <ClInclude Include="menu\punkscaler\punk_hud.h" />
+    <ClInclude Include="menu\punkscaler\punk_hw_sensors.h" />
+    <ClInclude Include="menu\punkscaler\punk_menu.h" />
+    <ClInclude Include="menu\punkscaler\punk_theme.h" />
+    <ClInclude Include="menu\punkscaler\punk_widgets.h" />
     <ClInclude Include="plugins\PluginApi.h" />
     <ClInclude Include="..\plugin_sdk\optiscaler_plugin.h" />
     <ClInclude Include="menu\i18n\MenuLocale.h" />
@@ -674,6 +709,8 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
     <ClCompile Include="shaders\fsrd_preprocess\FSRDPreprocessor_Dx12.cpp" />
     <ClCompile Include="upscalers\fsr31\FSRDFeature_Dx12.cpp" />
     <ClCompile Include="upscalers\opennr_rr\OpenNrRrFeature_Dx12.cpp" />
+    <ClCompile Include="upscalers\opensr\OpenSrFeature_Dx12.cpp" />
+    <ClCompile Include="upscalers\wronggpu_rr\WrongGpuRrBridge.cpp" />
     <ClCompile Include="upscalers\opennr_rr\OpenNrRrFeature_Vk.cpp" />
     <ClCompile Include="upscalers\fsr31\FSR31Feature_Dx12.cpp" />
     <ClCompile Include="shaders\reproject\mouseInputs\InputCollection.cpp" />
@@ -715,7 +752,13 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
     <ClCompile Include="low_latency\low_latency_tech\ll_xell.cpp" />
     <ClCompile Include="nvapi\fakenvapi\nvapi_calls.cpp" />
     <ClCompile Include="framegen\nvngx\Nvngx_FFX.cpp" />
+    <ClCompile Include="framegen\nvngx\Nvngx_OpenFG.cpp" />
+    <ClCompile Include="framegen\openfg\OpenFG_Bridge.cpp" />
+    <ClCompile Include="framegen\openfg\OpenFG_Pacer.cpp" />
+    <ClCompile Include="framegen\openfg\OpenFG_StallWatch.cpp" />
+    <ClCompile Include="framegen\openfg\OpenFG_VkMulti.cpp" />
     <ClCompile Include="framegen\nvngx\Nvngx_Nukems.cpp" />
+    <ClCompile Include="framegen\nvngx\Nvngx_Custom.cpp" />
     <ClCompile Include="framegen\nvngx\Nvngx_Arturs.cpp" />
     <ClCompile Include="NVNGX_Parameter.cpp" />
     <ClCompile Include="framegen\nvngx\Nvngx_DllProxy.cpp" />
@@ -879,6 +922,12 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
     <ClCompile Include="hooks\Vulkan_Hooks.cpp" />
     <ClCompile Include="hooks\GL_Hooks.cpp" />
     <ClCompile Include="menu\menu_common.cpp" />
+    <ClCompile Include="menu\punkscaler\punk_fg_bench.cpp" />
+    <ClCompile Include="menu\punkscaler\punk_hud.cpp" />
+    <ClCompile Include="menu\punkscaler\punk_hw_sensors.cpp" />
+    <ClCompile Include="menu\punkscaler\punk_menu.cpp" />
+    <ClCompile Include="menu\punkscaler\punk_theme.cpp" />
+    <ClCompile Include="menu\punkscaler\punk_widgets.cpp" />
     <ClCompile Include="plugins\PluginApi.cpp" />
     <ClCompile Include="menu\i18n\MenuLocale.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader><AdditionalOptions>/utf-8 %(AdditionalOptions)</AdditionalOptions></ClCompile>
     <ClCompile Include="menu\i18n\MenuLocaleTables.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader><AdditionalOptions>/utf-8 %(AdditionalOptions)</AdditionalOptions></ClCompile>

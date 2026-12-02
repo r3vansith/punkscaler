@@ -30,6 +30,8 @@
 #include <dlssnr/amd/VulkanPresentExperimental.h>
 #include <dlssnr/amd/AmdBridge.h>
 #include <upscalers/opennr_rr/OpenNrRrFeature_Vk.h>
+#include <framegen/openfg/OpenFG_Bridge.h>
+#include <framegen/openfg/OpenFG_VkMulti.h>
 
 #include <detours/detours.h>
 #include <misc/IdentifyGpu.h>
@@ -51,6 +53,8 @@ static uint32_t _nrGraphicsFamily = UINT32_MAX;
 
 static std::mutex _vkApiVersionMutex;
 static std::unordered_map<VkInstance, uint32_t> _instanceApiVersions;
+// what the driver was given, after the FG raise: OpenFG's kernels need a 1.3 instance in fact, not only asked for
+static std::unordered_map<VkInstance, uint32_t> _instanceDriverApiVersions;
 static std::unordered_map<VkPhysicalDevice, VkInstance> _physicalDeviceInstances;
 
 static std::mutex _surfaceWindowsMutex;
@@ -109,6 +113,20 @@ static bool FromFGOutput(void* returnAddress)
 static VkResult FGOutputQueuePresent(VkQueue queue, const VkPresentInfoKHR* pPresentInfo)
 {
     MenuCommon::FGOutputPresent();
+
+    // OpenFG 3X+ in Vulkan: its extra generated frames go between FFX's generated and real presents
+    if (OpenFG::VkMultiReady())
+    {
+        uint32_t extras = 0;
+        const VkResult result = OpenFG::VkMultiPresent(queue, pPresentInfo, o_QueuePresentKHR, o_AcquireNextImageKHR,
+                                                       o_GetSwapchainImagesKHR, extras);
+
+        for (uint32_t i = 0; i < extras; i++)
+            MenuCommon::FGOutputPresent();
+
+        return result;
+    }
+
     return o_QueuePresentKHR(queue, pPresentInfo);
 }
 
@@ -326,6 +344,11 @@ static IFGFeature_Vk* CreateFGFeature()
     if (state.currentVkFG != nullptr || !supportedInput)
         return state.currentVkFG;
 
+    // OpenFG on the final image presents in a D3D12 window of its own; the game's swapchain stays the game's
+    if (state.openFgActive && Config::Instance()->OpenFGVulkanFinalImage.value_or_default() &&
+        Config::Instance()->DlssNrPresent.value_or_default())
+        return nullptr;
+
     if (state.activeFgOutput == FGOutput::FSRFG)
     {
         // Driver provided ML FG works without amd_fidelityfx_vk.dll
@@ -445,6 +468,7 @@ static void UntrackInstance(VkInstance instance)
 {
     std::scoped_lock lock(_vkApiVersionMutex);
     _instanceApiVersions.erase(instance);
+    _instanceDriverApiVersions.erase(instance);
 
     for (auto it = _physicalDeviceInstances.begin(); it != _physicalDeviceInstances.end();)
     {
@@ -555,12 +579,15 @@ static VkResult hkvkCreateInstance(const VkInstanceCreateInfo* pCreateInfo, cons
         if (localCreateInfo.pApplicationInfo != nullptr)
             appInfo = *localCreateInfo.pApplicationInfo;
 
-        if (appInfo.apiVersion < VK_API_VERSION_1_2)
-        {
-            LOG_INFO("Raising the API version from {}.{} to 1.2 for FG", VK_API_VERSION_MAJOR(appInfo.apiVersion),
-                     VK_API_VERSION_MINOR(appInfo.apiVersion));
+        // OpenFG's kernels ([FrameGen] OpenFGVulkan) are SPIR-V 1.6: a Vulkan 1.3 device
+        const uint32_t fgApiVersion = OpenFG::VkWanted() ? VK_API_VERSION_1_3 : VK_API_VERSION_1_2;
 
-            appInfo.apiVersion = VK_API_VERSION_1_2;
+        if (appInfo.apiVersion < fgApiVersion)
+        {
+            LOG_INFO("Raising the API version from {}.{} to 1.{} for FG", VK_API_VERSION_MAJOR(appInfo.apiVersion),
+                     VK_API_VERSION_MINOR(appInfo.apiVersion), VK_API_VERSION_MINOR(fgApiVersion));
+
+            appInfo.apiVersion = fgApiVersion;
             localCreateInfo.pApplicationInfo = &appInfo;
         }
     }
@@ -577,6 +604,10 @@ static VkResult hkvkCreateInstance(const VkInstanceCreateInfo* pCreateInfo, cons
         {
             std::scoped_lock lock(_vkApiVersionMutex);
             _instanceApiVersions[*pInstance] = requestedApiVersion;
+            _instanceDriverApiVersions[*pInstance] =
+                localCreateInfo.pApplicationInfo != nullptr && localCreateInfo.pApplicationInfo->apiVersion != 0
+                    ? localCreateInfo.pApplicationInfo->apiVersion
+                    : VK_API_VERSION_1_0;
         }
 
         State::Instance().VulkanInstance = *pInstance;
@@ -763,6 +794,31 @@ static VkResult hkvkCreateDevice(VkPhysicalDevice physicalDevice, const VkDevice
 
         timelineSemaphoresEnabled = TimelineSemaphoresEnabled(&localCreateInfo);
 
+        // OpenFG in a Vulkan game ([FrameGen] OpenFGVulkan, FSR FG swapchain): its kernels run on this device too, their
+        // extension and features go in first (OpenRR's on top). Refused: made again without, FSR FG as before.
+        VkDeviceCreateInfo openFgInfo {};
+        void* openFgSetup = nullptr;
+        const VkDeviceCreateInfo* createInfo = &localCreateInfo;
+        if (fg != nullptr && OpenFG::VkWanted())
+        {
+            // the version the driver got for this instance (raised above unless that create was skipped); untracked:
+            // unknown, refused
+            uint32_t driverApiVersion = 0;
+            {
+                std::scoped_lock lock(_vkApiVersionMutex);
+                if (auto it = _instanceDriverApiVersions.find(physicalDeviceInstance);
+                    it != _instanceDriverApiVersions.end())
+                    driverApiVersion = it->second;
+            }
+
+            LOG_INFO("OpenFG Vulkan: instance API version {}.{} (the game asked for {}.{})",
+                     VK_API_VERSION_MAJOR(driverApiVersion), VK_API_VERSION_MINOR(driverApiVersion),
+                     VK_API_VERSION_MAJOR(requestedApiVersion), VK_API_VERSION_MINOR(requestedApiVersion));
+
+            if (OpenFG::PrepareVkDevice(physicalDevice, driverApiVersion, &localCreateInfo, &openFgInfo, &openFgSetup))
+                createInfo = &openFgInfo;
+        }
+
         // OpenRR in a Vulkan game: the runtime's kernels run on this device, so what they need goes in now (the
         // runtime names it: extensions, features, one queue of its own). A device that refuses it is made again
         // without, and Ray Reconstruction then stays with the other providers.
@@ -771,7 +827,7 @@ static VkResult hkvkCreateDevice(VkPhysicalDevice physicalDevice, const VkDevice
         if (Config::Instance()->OpenNrRrEnabled.value_or_default() && !State::Instance().vulkanSkipHooks &&
             !State::Instance().creatingD3DDevice && !IsDxgiBackedCaller(_ReturnAddress()) &&
             IdentifyGpu::getPrimaryGpu().vendorId == VendorId::AMD &&
-            OpenNrRr::PrepareVkDevice(physicalDevice, &localCreateInfo, &openRrInfo, &openRrSetup))
+            OpenNrRr::PrepareVkDevice(physicalDevice, createInfo, &openRrInfo, &openRrSetup))
         {
             result = o_vkCreateDevice(physicalDevice, &openRrInfo, pAllocator, pDevice);
             OpenNrRr::FinishVkDevice(openRrSetup, physicalDevice, result == VK_SUCCESS ? *pDevice : VK_NULL_HANDLE,
@@ -781,12 +837,24 @@ static VkResult hkvkCreateDevice(VkPhysicalDevice physicalDevice, const VkDevice
             {
                 LOG_WARN("OpenRR Vulkan: vkCreateDevice with the runtime's additions returned {}, again without them",
                          (int) result);
-                result = o_vkCreateDevice(physicalDevice, &localCreateInfo, pAllocator, pDevice);
+                result = o_vkCreateDevice(physicalDevice, createInfo, pAllocator, pDevice);
             }
         }
         else
         {
-            result = o_vkCreateDevice(physicalDevice, &localCreateInfo, pAllocator, pDevice);
+            result = o_vkCreateDevice(physicalDevice, createInfo, pAllocator, pDevice);
+        }
+
+        if (openFgSetup != nullptr)
+        {
+            OpenFG::FinishVkDevice(openFgSetup, result == VK_SUCCESS ? *pDevice : VK_NULL_HANDLE);
+
+            if (result != VK_SUCCESS)
+            {
+                LOG_WARN("OpenFG Vulkan: vkCreateDevice with the runtime's additions returned {}, again without them",
+                         (int) result);
+                result = o_vkCreateDevice(physicalDevice, &localCreateInfo, pAllocator, pDevice);
+            }
         }
     }
 
@@ -1633,6 +1701,7 @@ void VulkanHooks::Hook(HMODULE vulkan1)
 
         std::scoped_lock lock(_vkApiVersionMutex);
         _instanceApiVersions.clear();
+        _instanceDriverApiVersions.clear();
         _physicalDeviceInstances.clear();
     }
 }
@@ -1722,6 +1791,7 @@ void VulkanHooks::Unhook()
 
         std::scoped_lock lock(_vkApiVersionMutex);
         _instanceApiVersions.clear();
+        _instanceDriverApiVersions.clear();
         _physicalDeviceInstances.clear();
     }
 }

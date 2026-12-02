@@ -282,7 +282,7 @@ class StreamlineProxy
             }
         }
 
-        bool result = _slReflexGetState != nullptr;
+        bool result = _slPCLSetMarker != nullptr;
         LOG_INFO("Result: {}", result);
         return pcl;
     }
@@ -657,7 +657,14 @@ class StreamlineProxy
 
     inline static void slLogCallback(sl::LogType type, const char* msg)
     {
-        size_t len = std::strlen(msg) - 1;
+        if (msg == nullptr || msg[0] == '\0')
+            return;
+
+        size_t len = std::strlen(msg);
+        while (len > 0 && (msg[len - 1] == '\n' || msg[len - 1] == '\r'))
+            --len;
+        if (len == 0)
+            return;
 
         // Streamline repeats a status error on every present (RDR2: hundreds a second), and writing each one stalls
         // the presenting thread. A message is keyed past its time and thread prefix and logged once, then every

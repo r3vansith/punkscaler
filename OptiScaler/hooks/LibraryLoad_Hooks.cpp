@@ -31,6 +31,7 @@
 #include <hooks/Vulkan_Hooks.h>
 #include <hooks/Gdi32_Hooks.h>
 #include <hooks/Streamline_Hooks.h>
+#include <framegen/nvngx/Nvngx_Custom.h>
 #include <hooks/Amdxc64_Hooks.h>
 
 #include <misc/IdentifyGpu.h>
@@ -202,6 +203,12 @@ HMODULE LibraryLoadHooks::LoadLibraryCheckW(std::wstring libName, LPCWSTR lpLibF
 
     if (CheckDllNameW(&libName, &xessfgNamesW))
     {
+        if (HMODULE bundled = Nvngx_Custom::BundledXeFGModule(); bundled != nullptr)
+            return bundled;
+
+        if (HMODULE optiXeFG = XeFGProxy::Module(); optiXeFG != nullptr)
+            return optiXeFG;
+
         HMODULE xessfg = NtdllProxy::LoadLibraryExW_Ldr(L"libxess_fg.dll", NULL, 0);
         return xessfg;
     }
@@ -379,7 +386,7 @@ HMODULE LibraryLoadHooks::LoadLibraryCheckW(std::wstring libName, LPCWSTR lpLibF
         {
             if (DxgiProxy::Module() != nullptr)
             {
-                LOG_INFO("Calling CreateDxgiFactory methods for overlay!");
+                LOG_INFO("Calling CreateDxgiFactory methods for overlay {}!", dllName);
                 IDXGIFactory* factory = nullptr;
                 IDXGIFactory1* factory1 = nullptr;
                 IDXGIFactory2* factory2 = nullptr;
@@ -545,6 +552,12 @@ HMODULE LibraryLoadHooks::LoadLibraryCheckW(std::wstring libName, LPCWSTR lpLibF
     // Also the game's own XeFG, for its XeLL context
     if (CheckDllNameW(&libName, &xefgNamesW))
     {
+        if (State::Instance().activeFgInput != FGInput::XeFG)
+        {
+            if (HMODULE bundled = Nvngx_Custom::BundledXeFGModule(); bundled != nullptr)
+                return bundled;
+        }
+
         auto module = NtdllProxy::LoadLibraryExW_Ldr(lpLibFullPath, NULL, 0);
         XeFGInputs::Hook(module);
         return module;
@@ -767,7 +780,8 @@ std::optional<NTSTATUS> LibraryLoadHooks::FreeLibrary(PVOID lpLibrary)
 #endif
         result = TRUE;
     }
-    else if (lpLibrary == XeFGProxy::Module())
+    else if (lpLibrary == XeFGProxy::Module() ||
+             (Nvngx_Custom::BundledXeFGModule() != nullptr && lpLibrary == Nvngx_Custom::BundledXeFGModule()))
     {
 #ifdef LOG_LIB_OPERATIONS
         LOG_WARN("Call for XeFG, caller: {}", Util::WhoIsTheCaller(_ReturnAddress()));

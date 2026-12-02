@@ -9,18 +9,27 @@
 // https://learn.microsoft.com/en-us/windows/win32/sync/using-waitable-timer-objects
 inline int FrameLimit::timer_sleep(int64_t hundred_ns)
 {
-    static HANDLE timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    struct ThreadHighResTimer
+    {
+        HANDLE handle = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+        ~ThreadHighResTimer()
+        {
+            if (handle)
+                CloseHandle(handle);
+        }
+    };
+    static thread_local ThreadHighResTimer timer;
     LARGE_INTEGER due_time;
 
     due_time.QuadPart = -hundred_ns;
 
-    if (!timer)
+    if (!timer.handle)
         return 1;
 
-    if (!SetWaitableTimerEx(timer, &due_time, 0, NULL, NULL, NULL, 0))
+    if (!SetWaitableTimerEx(timer.handle, &due_time, 0, NULL, NULL, NULL, 0))
         return 2;
 
-    if (WaitForSingleObject(timer, 1000) != WAIT_OBJECT_0)
+    if (WaitForSingleObject(timer.handle, 1000) != WAIT_OBJECT_0)
         return 3;
 
     return 0;
@@ -32,6 +41,7 @@ inline int FrameLimit::busywait_sleep(int64_t ns)
     auto wait_until = current_time + ns;
     while (current_time < wait_until)
     {
+        YieldProcessor();
         current_time = Util::GetTimestamp();
     }
     return 0;
@@ -39,7 +49,7 @@ inline int FrameLimit::busywait_sleep(int64_t ns)
 
 inline int FrameLimit::combined_sleep(int64_t ns)
 {
-    constexpr int64_t busywait_threshold = 2'000'000; // 2ms
+    constexpr int64_t busywait_threshold = 600'000; // 0.6ms (Win11 high-res timer + YieldProcessor)
     int status {};
     auto current_time = Util::GetTimestamp();
     if (ns <= busywait_threshold)

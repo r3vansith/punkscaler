@@ -13,8 +13,15 @@ namespace
 // created, so a value changed in the menu applies from the next launch, never to this session.
 const std::optional<std::string>& LaunchValue()
 {
-    static const std::optional<std::string> value =
-        Config::Instance()->NrBackend.has_value() ? std::optional(Config::Instance()->NrBackend.value()) : std::nullopt;
+    static const std::optional<std::string> value = []() -> std::optional<std::string>
+    {
+        auto* cfg = Config::Instance();
+        std::optional<std::string> v =
+            cfg->NrBackend.has_value() ? std::optional(cfg->NrBackend.value()) : std::nullopt;
+        LOG_DEBUG("DlssNr::Backend::LaunchValue latched: has_value={} value='{}'", v.has_value(),
+                  v.value_or("<nullopt>"));
+        return v;
+    }();
     return value;
 }
 } // namespace

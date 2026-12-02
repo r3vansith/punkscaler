@@ -5,7 +5,11 @@
 class Nvngx_DllProxy : public IFGNvngx
 {
   private:
-    ID3D12Resource* depthCopy[2] {};
+    static constexpr size_t kDepthCopySlots = 6;
+    ID3D12Resource* depthCopy[kDepthCopySlots] {};
+    D3D12_RESOURCE_STATES depthCopyState[kDepthCopySlots] {};
+    size_t depthCopyIndex = 0;
+    ID3D12Resource* activeDepthCopy = nullptr;
 
   protected:
     HMODULE dll = nullptr;
@@ -43,8 +47,8 @@ class Nvngx_DllProxy : public IFGNvngx
         if (dll)
             FreeLibrary(dll);
 
-        SAFE_RELEASE(depthCopy[0]);
-        SAFE_RELEASE(depthCopy[1]);
+        for (auto& res : depthCopy)
+            SAFE_RELEASE(res);
     };
 
     bool isDx12Available() override final { return _DLSSG_D3D12_Init != nullptr; };

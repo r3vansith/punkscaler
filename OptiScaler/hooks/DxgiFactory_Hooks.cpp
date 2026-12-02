@@ -15,11 +15,16 @@
 #include <misc/HiddenWindow.h>
 #include <with_dx12/with_dx12.h>
 #include <wrapped/wrapped_swapchain.h>
+#include <misc/DeferredRelease.h>
+#include <framegen/openfg/OpenFG_Pacer.h>
 #include <with_dx12/dx11_with_dx12_sc.h>
 
 #include <d3d11.h>
 #include <magic_enum.hpp>
 #include <detours/detours.h>
+#include <mutex>
+
+static std::mutex s_factoryHookMutex;
 
 // #define DETAILED_SC_LOGS
 
@@ -238,6 +243,8 @@ static bool PrepareDx12InteropDesc1(DXGI_SWAP_CHAIN_DESC1& desc, bool tearingSup
 
 void DxgiFactoryHooks::HookToFactory(IDXGIFactory* pFactory)
 {
+    std::lock_guard<std::mutex> lock(s_factoryHookMutex);
+
     if (pFactory == nullptr || o_EnumAdapters != nullptr)
         return;
 
@@ -249,7 +256,19 @@ void DxgiFactoryHooks::HookToFactory(IDXGIFactory* pFactory)
 
     void** pFactoryVTable = *reinterpret_cast<void***>(real);
 
-    DetourTransactionBegin();
+    LONG beginRes = ERROR_INVALID_OPERATION;
+    for (int attempt = 0; attempt < 40; ++attempt)
+    {
+        beginRes = DetourTransactionBegin();
+        if (beginRes == NO_ERROR)
+            break;
+        Sleep(1);
+    }
+    if (beginRes != NO_ERROR)
+    {
+        LOG_ERROR("Failed to begin IDXGIFactory detour transaction: {:X}", beginRes);
+        return;
+    }
     DetourUpdateThread(GetCurrentThread());
 
     if (o_EnumAdapters == nullptr)
@@ -358,6 +377,8 @@ void DxgiFactoryHooks::HookToFactory(IDXGIFactory* pFactory)
 
 void DxgiFactoryHooks::HookToDLSSGFactory(IDXGIFactory* pFactory)
 {
+    std::lock_guard<std::mutex> lock(s_factoryHookMutex);
+
     if (pFactory == nullptr || o_DLSSGCreateSwapChain != nullptr)
         return;
 
@@ -371,7 +392,19 @@ void DxgiFactoryHooks::HookToDLSSGFactory(IDXGIFactory* pFactory)
 
     void** pFactoryVTable = *reinterpret_cast<void***>(pFactory);
 
-    DetourTransactionBegin();
+    LONG beginRes = ERROR_INVALID_OPERATION;
+    for (int attempt = 0; attempt < 40; ++attempt)
+    {
+        beginRes = DetourTransactionBegin();
+        if (beginRes == NO_ERROR)
+            break;
+        Sleep(1);
+    }
+    if (beginRes != NO_ERROR)
+    {
+        LOG_ERROR("Failed to begin DLSSG IDXGIFactory detour transaction: {:X}", beginRes);
+        return;
+    }
     DetourUpdateThread(GetCurrentThread());
 
     if (o_DLSSGCreateSwapChain == nullptr)
@@ -1126,11 +1159,43 @@ HRESULT DxgiFactoryHooks::CreateSwapChainForHwnd(IDXGIFactory2* realFactory, IUn
                 State::Instance().skipHeapCapture = true;
         }
 
+        // OpenFG 4X and up: the real swapchain presents on a queue of the pacer, not on the game's (where Streamline
+        // paces with GPU waits); nullptr when the pacer does not go on this swapchain. Also the FFX swapchain's real one
+        // (OpenFG 3X and up with FG Input Upscaler / FSR FG): the FFX swapchain plays Streamline's part there
+        IUnknown* pacerQueue = nullptr;
+        if (!_skipFGSwapChainCreation || OpenFG::FfxCreating())
+        {
+            IUnknown* realQueue = nullptr;
+            if (!Util::CheckForRealObject(__FUNCTION__, pDevice, &realQueue))
+                realQueue = pDevice;
+            pacerQueue = OpenFG::PacerPresentQueue(realQueue);
+        }
+        IUnknown* createDevice = pacerQueue != nullptr ? pacerQueue : pDevice;
+
         {
             ScopedSkipParentWrapping skipParentWrapping {};
-            result = o_CreateSwapChainForHwnd(realFactory, pDevice, hWnd, &localDesc,
+            result = o_CreateSwapChainForHwnd(realFactory, createDevice, hWnd, &localDesc,
                                               pFullscreenDesc != nullptr ? &localFullscreenDesc : nullptr,
                                               pRestrictToOutput, ppSwapChain);
+
+            // The window still has the old swapchain: a game that recreates it to turn its DLSS-FG on (Resident Evil
+            // Requiem) asked right after Streamline let go of its proxy, while references to the old one were still
+            // on their way out (Streamline's present threads, deferred releases of ours). Failing here left Streamline
+            // without a swapchain and the game crashed. Wait for them, at most ~2.5 s (the deferred releases' age).
+            for (int retry = 0; result == E_ACCESSDENIED && retry < 50; ++retry)
+            {
+                if (retry == 0)
+                    LOG_WARN("CreateSwapChainForHwnd: the window still has a swapchain, waiting for it to go");
+
+                DeferredRelease::Collect();
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                result = o_CreateSwapChainForHwnd(realFactory, createDevice, hWnd, &localDesc,
+                                                  pFullscreenDesc != nullptr ? &localFullscreenDesc : nullptr,
+                                                  pRestrictToOutput, ppSwapChain);
+
+                if (result == S_OK)
+                    LOG_INFO("CreateSwapChainForHwnd: created after {} ms", (retry + 1) * 50);
+            }
         }
 
         if (!_skipFGSwapChainCreation)
@@ -1169,7 +1234,8 @@ HRESULT DxgiFactoryHooks::CreateSwapChainForHwnd(IDXGIFactory2* realFactory, IUn
             WrappedIDXGISwapChain4* wrapped;
             if ((*ppSwapChain)->QueryInterface(IID_PPV_ARGS(&wrapped)) != S_OK)
             {
-                *ppSwapChain = new WrappedIDXGISwapChain4(realSC, readDevice, hWnd, localDesc.Flags, false);
+                *ppSwapChain = new WrappedIDXGISwapChain4(realSC, pacerQueue != nullptr ? pacerQueue : readDevice, hWnd,
+                                                          localDesc.Flags, false);
 
                 LOG_DEBUG("Created new WrappedIDXGISwapChain4: {0:X}, pDevice: {1:X}", (uintptr_t) *ppSwapChain,
                           (uintptr_t) pDevice);
@@ -1178,6 +1244,11 @@ HRESULT DxgiFactoryHooks::CreateSwapChainForHwnd(IDXGIFactory2* realFactory, IUn
                     State::Instance().currentSwapchain = *ppSwapChain;
 
                 State::Instance().currentWrappedSwapchain = *ppSwapChain;
+
+                // OpenFG 4X and up: its pacer goes between Streamline and the wrapper (the State pointers stay on the
+                // wrapper, which the pacer keeps alive)
+                if (pacerQueue != nullptr)
+                    *ppSwapChain = OpenFG::WrapWithPacer(*ppSwapChain, readDevice, pacerQueue);
             }
             else
             {
@@ -1188,6 +1259,10 @@ HRESULT DxgiFactoryHooks::CreateSwapChainForHwnd(IDXGIFactory2* realFactory, IUn
         {
             LOG_ERROR("CreateSwapChainForHwnd failed: {:X}", (UINT) result);
         }
+
+        // the swapchain (and the pacer) hold their own references to it
+        if (pacerQueue != nullptr)
+            pacerQueue->Release();
     }
 
     if (firstCall)

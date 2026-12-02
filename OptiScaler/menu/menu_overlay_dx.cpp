@@ -1026,10 +1026,14 @@ void MenuOverlayDx::FinalImageFrameGen(IDXGISwapChain* fgSwapChain)
     fgSwapChain->GetDesc(&desc);
     // No NR while the window is minimized, as without frame generation; XeFG keeps its guides.
     const bool neural = config.DlssNrEnabled.value_or_default() && !(desc.OutputWindow && IsIconic(desc.OutputWindow));
-    const bool fgEnabled = config.FGEnabled.value_or_default();
-    // XeFG, or the DLSSG output (OptiScaler's own Streamline, which NeuralHub's DLSS-FG serves on AMD).
+    // XeFG, or the DLSSG output (OptiScaler's own Streamline, which NeuralHub's DLSS-FG serves on AMD), or OpenFG on
+    // FSR FG's swapchain ([FrameGen] OpenFGFinalImage, its own switch; FFX and OpenFG pace its presents).
     const bool dlssg = state.activeFgOutput == FGOutput::DLSSG;
-    const bool xefg = (state.activeFgOutput == FGOutput::XeFG || dlssg) && state.activeFgInput == FGInput::Upscaler;
+    const bool openFg = state.activeFgOutput == FGOutput::FSRFG && state.openFgActive &&
+                        config.OpenFGFinalImage.value_or_default() && state.activeFgInput == FGInput::Upscaler;
+    const bool fgEnabled = openFg ? config.OpenFGEnabled.value_or_default() : config.FGEnabled.value_or_default();
+    const bool xefg =
+        ((state.activeFgOutput == FGOutput::XeFG || dlssg) && state.activeFgInput == FGInput::Upscaler) || openFg;
     AmdPresentExperimental::Guides guides;
     bool ready = false;
 
@@ -1094,14 +1098,16 @@ void MenuOverlayDx::FinalImageFrameGen(IDXGISwapChain* fgSwapChain)
 
     // XeFG generates: OptiScaler spaces its presents and the pacing hooks forward, until a quarter second after the
     // last such frame. Streamline paces DLSSG's presents itself.
-    if (!dlssg)
+    if (!dlssg && !openFg)
         SpaceFrameGeneration();
 
     // Optical flow has no camera: an identity view, a nominal projection and pixel motion at output size.
     fg->SetCameraValues(0.1f, 1000.0f, 1.5707963f, float(guides.width) / float(guides.height));
     fg->SetMVScale(1.0f, 1.0f);
     fg->SetJitter(0.0f, 0.0f);
-    fg->SetReset(guides.reset);
+    // OpenFG keeps its history over the optical flow's scene cuts: a reset there cross-faded the next generated frames
+    // (a copy of each edge at half strength), and the cut is seen a frame late. A flash in the game is such a cut.
+    fg->SetReset(guides.reset && !openFg);
     fg->SetInterpolationRect(guides.width, guides.height);
 
     Dx12Resource resource {};

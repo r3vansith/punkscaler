@@ -168,4 +168,12 @@ class XeFGInputs
     // The FG output's swapchain stands in for libxess_fg's, Unreal's XeFG only tags frames when it answers as one
     static bool IsXeFGSwapChainIID(REFIID riid);
     static uint32_t MaxInterpolations() { return _passMax; }
+    static bool IsPassthroughActive(uint32_t* outInterpolated = nullptr)
+    {
+        const bool active = (_passContext != nullptr) &&
+                            (_passEnabled != UINT32_MAX ? (_passEnabled != 0) : (_passGameEnabled != 0));
+        if (outInterpolated != nullptr)
+            *outInterpolated = (_passCount >= 1) ? _passCount : _passGameCount;
+        return active;
+    }
 };

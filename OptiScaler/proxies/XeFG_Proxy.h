@@ -132,8 +132,12 @@ class XeFGProxy
         return GetModuleHandleExA(flags, name, module);
     }
 
+  public:
     static void PointXeLLLookupAtOurs(HMODULE module)
     {
+        if (module == nullptr)
+            return;
+
         DetourEnumerateImportsEx(module, nullptr, nullptr,
                                  [](PVOID, DWORD, LPCSTR func, PVOID* slot) -> BOOL
                                  {
@@ -152,7 +156,6 @@ class XeFGProxy
                                  });
     }
 
-  public:
     static HMODULE Module() { return _dll; }
     static std::wstring Module_Path() { return _dllPath; }
 

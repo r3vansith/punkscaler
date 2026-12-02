@@ -204,19 +204,22 @@ bool QueryHDRLuminanceRange(NVSDK_NGX_Parameter* InParameters, Nvngx_FFX_Handle*
         IdentifyGpu::getHardwareAdapter(factory.Get(), adapter.GetAddressOf(), D3D_FEATURE_LEVEL_12_0);
 
         // Then check the first HDR-capable output
-        for (uint32_t j = 0; adapter->EnumOutputs(j, &output) == S_OK; j++)
+        if (adapter)
         {
-            if (IDXGIOutput6* output6; output->QueryInterface(IID_PPV_ARGS(&output6)) == S_OK)
+            for (uint32_t j = 0; adapter->EnumOutputs(j, &output) == S_OK; j++)
             {
-                DXGI_OUTPUT_DESC1 outputDesc = {};
-                output6->GetDesc1(&outputDesc);
-                output6->Release();
-
-                if (outputDesc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 && !handle->hdrRangeSet)
+                if (IDXGIOutput6* output6; output->QueryInterface(IID_PPV_ARGS(&output6)) == S_OK)
                 {
-                    handle->hdrMinLuminance = outputDesc.MinLuminance;
-                    handle->hdrMaxLuminance = outputDesc.MaxLuminance;
-                    handle->hdrRangeSet = true;
+                    DXGI_OUTPUT_DESC1 outputDesc = {};
+                    output6->GetDesc1(&outputDesc);
+                    output6->Release();
+
+                    if (outputDesc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 && !handle->hdrRangeSet)
+                    {
+                        handle->hdrMinLuminance = outputDesc.MinLuminance;
+                        handle->hdrMaxLuminance = outputDesc.MaxLuminance;
+                        handle->hdrRangeSet = true;
+                    }
                 }
             }
         }
@@ -255,6 +258,9 @@ NVSDK_NGX_Result Nvngx_FFX::D3D12_EvaluateFeature(ID3D12GraphicsCommandList* InC
     InParameters->Get("DLSSG.Depth", &depth);
     InParameters->Get("DLSSG.MVecs", &motionVectors);
     InParameters->Get("DLSSG.OutputInterpolated", &output);
+
+    if (!backbuffer || !output)
+        return NVSDK_NGX_Result_FAIL_InvalidParameter;
 
     auto outputFfx = ffxApiGetResourceDX12(output, FFX_API_RESOURCE_STATE_UNORDERED_ACCESS);
 
@@ -365,16 +371,19 @@ NVSDK_NGX_Result Nvngx_FFX::D3D12_EvaluateFeature(ID3D12GraphicsCommandList* InC
 
     auto backbufferFormatFfx = ffxApiGetSurfaceFormatDX12(backbuffer->GetDesc().Format);
     uint32_t hudlessFormatFfx = 0;
-    static auto expectedHudlessFormatFfx = backbufferFormatFfx;
     if (hudless)
     {
         hudlessFormatFfx = ffxApiGetSurfaceFormatDX12(hudless->GetDesc().Format);
     }
 
-    if (expectedHudlessFormatFfx != hudlessFormatFfx)
+    if (!InOurHandle->expectedHudlessFormatFfx.has_value())
+    {
+        InOurHandle->expectedHudlessFormatFfx = hudlessFormatFfx;
+    }
+    else if (InOurHandle->expectedHudlessFormatFfx.value() != hudlessFormatFfx)
     {
         State::Instance().fgChanged = true;
-        expectedHudlessFormatFfx = hudlessFormatFfx;
+        InOurHandle->expectedHudlessFormatFfx = hudlessFormatFfx;
         LOG_DEBUG("Hudless format different than expected, reiniting to adjust");
     }
 
@@ -480,19 +489,25 @@ NVSDK_NGX_Result Nvngx_FFX::D3D12_EvaluateFeature(ID3D12GraphicsCommandList* InC
         }
 
         {
-            // Currently 0 is non-ML FG and 1 is ML FG
-            if (Config::Instance()->FfxFGIndex.value_or_default() < 0 ||
-                Config::Instance()->FfxFGIndex.value_or_default() >= State::Instance().ffxFGVersionIds.size())
-                Config::Instance()->FfxFGIndex.set_volatile_value(0);
-
             ffxOverrideVersion override = { 0 };
-            override.header.type = FFX_API_DESC_TYPE_OVERRIDE_VERSION;
-            override.versionId = State::Instance().ffxFGVersionIds[Config::Instance()->FfxFGIndex.value_or_default()];
+            if (!State::Instance().ffxFGVersionIds.empty())
+            {
+                // Currently 0 is non-ML FG and 1 is ML FG
+                if (Config::Instance()->FfxFGIndex.value_or_default() < 0 ||
+                    Config::Instance()->FfxFGIndex.value_or_default() >=
+                        static_cast<int>(State::Instance().ffxFGVersionIds.size()))
+                {
+                    Config::Instance()->FfxFGIndex.set_volatile_value(0);
+                }
 
-            backendDesc.header.pNext = &override.header;
+                const auto idx = static_cast<size_t>(Config::Instance()->FfxFGIndex.value_or_default());
+                override.header.type = FFX_API_DESC_TYPE_OVERRIDE_VERSION;
+                override.versionId = State::Instance().ffxFGVersionIds[idx];
+                backendDesc.header.pNext = &override.header;
 
-            _version.parse_version(
-                State::Instance().ffxFGVersionNames[Config::Instance()->FfxFGIndex.value_or_default()]);
+                if (idx < State::Instance().ffxFGVersionNames.size() && State::Instance().ffxFGVersionNames[idx])
+                    _version.parse_version(State::Instance().ffxFGVersionNames[idx]);
+            }
 
             ScopedSkipSpoofingGlobal skipSpoofingGlobal {};
             ScopedSkipHeapCapture skipHeapCapture {};
@@ -507,6 +522,15 @@ NVSDK_NGX_Result Nvngx_FFX::D3D12_EvaluateFeature(ID3D12GraphicsCommandList* InC
                 InOurHandle->createFailed = true;
 
                 return NVSDK_NGX_Result_Fail;
+            }
+
+            if (spdlog::default_logger()->level() == SPDLOG_LEVEL_TRACE)
+            {
+                ffxConfigureDescGlobalDebug1 fgLogging = {};
+                fgLogging.header.type = FFX_API_CONFIGURE_DESC_TYPE_GLOBALDEBUG1;
+                fgLogging.fpMessage = &fgLogCallback;
+                fgLogging.debugLevel = FFX_API_CONFIGURE_GLOBALDEBUG_LEVEL_VERBOSE;
+                FfxApiProxy::D3D12_Configure(&InOurHandle->fgContext->ctx, &fgLogging.header);
             }
         }
     }
@@ -549,12 +573,6 @@ NVSDK_NGX_Result Nvngx_FFX::D3D12_EvaluateFeature(ID3D12GraphicsCommandList* InC
         LOG_ERROR("Failed to configure FFX");
         return NVSDK_NGX_Result_Fail;
     }
-
-    ffxConfigureDescGlobalDebug1 fgLogging = {};
-    fgLogging.header.type = FFX_API_CONFIGURE_DESC_TYPE_GLOBALDEBUG1;
-    fgLogging.fpMessage = &fgLogCallback;
-    fgLogging.debugLevel = FFX_API_CONFIGURE_GLOBALDEBUG_LEVEL_VERBOSE;
-    ffxReturnCode_t loggingRetCode = FfxApiProxy::D3D12_Configure(&InOurHandle->fgContext->ctx, &fgLogging.header);
 
     ffxDispatchDescFrameGenerationPrepareCameraInfo dfgCameraData {};
     dfgCameraData.header.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE_CAMERAINFO;

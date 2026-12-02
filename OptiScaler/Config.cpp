@@ -164,6 +164,30 @@ bool Config::Reload(std::filesystem::path iniPath)
         // Frame Generation
         {
             FGEnabled.set_from_config(readBool("FrameGen", "Enabled"));
+            OpenFGEnabled.set_from_config(readBool("FrameGen", "OpenFGEnabled"));
+
+            if (auto preset = readString("FrameGen", "OpenFGPreset", true); preset == "a" || preset == "c")
+                OpenFGPreset.set_from_config(*preset == "a" ? 1 : 0);
+            OpenFGMaxGenerated.set_from_config(readInt("FrameGen", "OpenFGMaxGenerated"));
+            OpenFGOwnPacing.set_from_config(readBool("FrameGen", "OpenFGOwnPacing"));
+            OpenFGMultiplier.set_from_config(readInt("FrameGen", "OpenFGMultiplier"));
+            OpenFGAntiLagAt4X.set_from_config(readBool("FrameGen", "OpenFGAntiLagAt4X"));
+            OpenFGFrameBrake.set_from_config(readInt("FrameGen", "OpenFGFrameBrake"));
+            OpenFGAllowTearing.set_from_config(readBool("FrameGen", "OpenFGAllowTearing"));
+            OpenFGEvenSpacing.set_from_config(readBool("FrameGen", "OpenFGEvenSpacing"));
+            OpenFGEarlyStart.set_from_config(readBool("FrameGen", "OpenFGEarlyStart"));
+            OpenFGSpacingRatio.set_from_config(readFloat("FrameGen", "OpenFGSpacingRatio"));
+            OpenFGBrakeMargin.set_from_config(readFloat("FrameGen", "OpenFGBrakeMargin"));
+            OpenFGSharpWarp.set_from_config(readBool("FrameGen", "OpenFGSharpWarp"));
+            OpenFGUiRecompose.set_from_config(readBool("FrameGen", "OpenFGUiRecompose"));
+            OpenFGHdrPQ.set_from_config(readBool("FrameGen", "OpenFGHdrPQ"));
+            OpenFGEstimateCamera.set_from_config(readBool("FrameGen", "OpenFGEstimateCamera"));
+            OpenFGHdrPaperWhite.set_from_config(readFloat("FrameGen", "OpenFGHdrPaperWhite"));
+            OpenFGCubicWarp.set_from_config(readBool("FrameGen", "OpenFGCubicWarp"));
+            OpenFGReflectionGuard.set_from_config(readBool("FrameGen", "OpenFGReflectionGuard"));
+            OpenFGFinalImage.set_from_config(readBool("FrameGen", "OpenFGFinalImage"));
+            OpenFGVulkan.set_from_config(readBool("FrameGen", "OpenFGVulkan"));
+            OpenFGVulkanFinalImage.set_from_config(readBool("FrameGen", "OpenFGVulkanFinalImage"));
             ExternalFrameGeneration.set_from_config(readBool("FrameGen", "External"));
             FGDebugView.set_from_config(readBool("FrameGen", "DebugView"));
 
@@ -176,16 +200,24 @@ bool Config::Reload(std::filesystem::path iniPath)
             if (auto FGNvngxReplacementString = readString("FrameGen", "FGNvngxReplacement");
                 canUseNvngxReplacement && FGNvngxReplacementString.has_value())
             {
-                if (lstrcmpiA(FGNvngxReplacementString.value().c_str(), "none") == 0)
+                const auto& val = FGNvngxReplacementString.value();
+                if (lstrcmpiA(val.c_str(), "none") == 0)
                     FGNvngxReplacement.set_from_config(FGNvngxReplacement::None);
-                else if (lstrcmpiA(FGNvngxReplacementString.value().c_str(), "nukems") == 0)
+                else if (lstrcmpiA(val.c_str(), "nukems") == 0)
                     FGNvngxReplacement.set_from_config(FGNvngxReplacement::Nukems);
-                else if (lstrcmpiA(FGNvngxReplacementString.value().c_str(), "arturs") == 0)
+                else if (lstrcmpiA(val.c_str(), "arturs") == 0)
                     FGNvngxReplacement.set_from_config(FGNvngxReplacement::Arturs);
-                else if (lstrcmpiA(FGNvngxReplacementString.value().c_str(), "ffx") == 0)
+                else if (lstrcmpiA(val.c_str(), "ffx") == 0)
                     FGNvngxReplacement.set_from_config(FGNvngxReplacement::FFX);
-                else if (lstrcmpiA(FGNvngxReplacementString.value().c_str(), "combo") == 0)
+                else if (lstrcmpiA(val.c_str(), "combo") == 0)
                     FGNvngxReplacement.set_from_config(FGNvngxReplacement::Combo);
+                else if (lstrcmpiA(val.c_str(), "openfg") == 0)
+                    FGNvngxReplacement.set_from_config(FGNvngxReplacement::OpenFG);
+                else if (!val.empty() && lstrcmpiA(val.c_str(), "auto") != 0)
+                {
+                    FGNvngxReplacement.set_from_config(FGNvngxReplacement::Custom);
+                    FGNvngxCustomName.set_from_config(val);
+                }
             }
 
             if (auto forceXell = readBool("fakenvapi", "ForceXeLL"); forceXell.has_value() && forceXell.value())
@@ -396,6 +428,8 @@ bool Config::Reload(std::filesystem::path iniPath)
 
             Fsr4EnableWatermark.set_from_config(readBool("FSR", "Fsr4EnableWatermark"));
             Fsr4DoNotLoadAmdxc64.set_from_config(readBool("FSR", "Fsr4DoNotLoadAmdxc64"));
+            Fsr4FastShaders.set_from_config(readString("FSR", "Fsr4FastShaders", true));
+            FfxSrVariant.set_from_config(readString("Upscalers", "FfxSRProvider", true));
 
             if (auto setting = readInt("FSR", "Fsr4Preset"); setting.has_value() && setting >= 0 && setting <= 5)
                 Fsr4Preset.set_from_config(setting);
@@ -473,6 +507,10 @@ bool Config::Reload(std::filesystem::path iniPath)
                 FfxDenoiserFloorSoftMin.set_from_config(readFloat("FSR-RR", "FloorSoftMin"));
             }
 
+            OpenSrEnabled.set_from_config(readBool("OpenSR", "Enabled"));
+            OpenSrPreset.set_from_config(readString("OpenSR", "Preset", true));
+            OpenSrHistoryFilter.set_from_config(readBool("OpenSR", "HistoryFilter"));
+            OpenSrFast.set_from_config(readBool("OpenSR", "Fast"));
             OpenNrRrEnabled.set_from_config(readBool("OpenNR-RR", "Enabled"));
             // "loop" is gone; an ini that still has it gets display
             OpenNrRrNrOnDenoised.set_from_config(readString("OpenNR-RR", "NrOnDenoised", true).transform(
@@ -482,6 +520,10 @@ bool Config::Reload(std::filesystem::path iniPath)
             OpenNrRrMode.set_from_config(readString("OpenNR-RR", "Mode", true));
             OpenNrRrFp8.set_from_config(readBool("OpenNR-RR", "Fp8"));
             OpenNrRrBackend.set_from_config(readString("OpenNR-RR", "Backend", true));
+            OpenNrRrRuntimeVariant.set_from_config(readString("OpenNR-RR", "RuntimeVariant", true));
+            PunkRrEngine.set_from_config(readString("FSR-RR", "RrBackend", true));
+            if (auto punkRr = readString("PUNKScaler", "RrEngine", true); punkRr.has_value())
+                PunkRrEngine.set_from_config(punkRr);
             OpenNrRrVkInputLayout.set_from_config(readString("OpenNR-RR", "VkInputLayout", true));
             OpenNrRrUseDisocclusionMask.set_from_config(readBool("OpenNR-RR", "UseDisocclusionMask"));
             OpenNrRrUseSssGuide.set_from_config(readBool("OpenNR-RR", "UseSssGuide"));
@@ -613,6 +655,9 @@ bool Config::Reload(std::filesystem::path iniPath)
             NrBackend.set_from_config(readString("DlssNr", "NrBackend", true));
             HostComputeBackend.set_from_config(readString("DlssNr", "HostComputeBackend"));
             HostZeroCopy.set_from_config(readBool("DlssNr", "HostZeroCopy"));
+            DanielNrModel.set_from_config(readString("DlssNr", "DanielNrModel"));
+            NeuralHubFgPreset.set_from_config(readString("DlssNr", "NeuralHubFgPreset"));
+            NeuralHubSrModel.set_from_config(readString("DlssNr", "NeuralHubSrModel"));
             LmxxfDiagnostic.set_from_config(readString("DlssNr", "LmxxfDiagnostic", true));
             // true/false only; missing or "auto" => false (do not enable FitLarge by accident).
             {
@@ -835,6 +880,7 @@ bool Config::Reload(std::filesystem::path iniPath)
             NvngxFGDispatchFlags.set_from_config(readUInt("NvngxFG", "DispatchFlags"));
             NvngxFGShowDebug.set_from_config(readBool("NvngxFG", "ShowDebug"));
             NvngxFGDisableHudless.set_from_config(readBool("NvngxFG", "DisableHudless"));
+            NvngxFGSkipHudlessFixup.set_from_config(readBool("NvngxFG", "SkipHudlessFixup"));
         }
 
         // Logging
@@ -997,6 +1043,21 @@ bool Config::Reload(std::filesystem::path iniPath)
             UseDASDepthAwareSharpen.set_from_config(readBool("CAS", "UseDASDepthAwareSharpen"));
             DADepthIsLinear.set_from_config(readBool("CAS", "DADepthIsLinear"));
 
+            if (auto setting = readInt("CAS", "BabaModel"); setting.has_value())
+                BabaNeuralModel.set_from_config(std::clamp(setting.value(), 0, 1));
+
+            if (auto setting = readFloat("CAS", "BabaEdgeResponse"); setting.has_value())
+                BabaNeuralEdgeResponse.set_from_config(std::clamp(setting.value(), -1.0f, 1.0f));
+
+            if (auto setting = readInt("CAS", "BabaDebugView"); setting.has_value())
+                BabaNeuralDebugView.set_from_config(std::clamp(setting.value(), 0, 2));
+
+            if (auto setting = readInt("CAS", "OptiSharpenModel"); setting.has_value())
+                OptiSharpenModel.set_from_config(std::clamp(setting.value(), 0, 3));
+
+            if (auto setting = readInt("CAS", "OptiSharpenDebugView"); setting.has_value())
+                OptiSharpenDebugView.set_from_config(std::clamp(setting.value(), 0, 2));
+
             MotionSharpnessDebug.set_from_config(readBool("CAS", "SharpenerDebug"));
         }
 
@@ -1113,6 +1174,7 @@ bool Config::Reload(std::filesystem::path iniPath)
         {
             CheckForUpdate.set_from_config(readBool("Hotfix", "CheckForUpdate"));
             DisableOverlays.set_from_config(readBool("Hotfix", "DisableOverlays"));
+            ResizeReleasedSwapchain.set_from_config(readBool("Hotfix", "ResizeReleasedSwapchain"));
 
             SimulateWaitableObject.set_from_config(readBool("Hotfix", "SimulateWaitableObject"));
 
@@ -1179,9 +1241,12 @@ bool Config::Reload(std::filesystem::path iniPath)
                 const auto nr = NrBackend.value_or_default();
                 const bool danielNr = nr.empty() || _stricmp(nr.c_str(), "auto") == 0 || _stricmp(nr.c_str(), "daniel") == 0;
                 const auto output = FGOutput.value_for_config_ignore_default();
+                const auto replacement = FGNvngxReplacement.value_for_config_ignore_default();
+                const bool hasCustomNgxFg = replacement.has_value() && *replacement != FGNvngxReplacement::None;
                 const bool neuralHubFg = DlssNr::AmdBridge::NeuralHubFgInstalled(
-                    library, HostComputeBackend.value_or_default(), output == FGOutput::DLSSG,
-                    output.has_value() && *output != FGOutput::DLSSG && *output != FGOutput::NoFG, danielNr);
+                    library, HostComputeBackend.value_or_default(), output == FGOutput::DLSSG && !hasCustomNgxFg,
+                    hasCustomNgxFg || (output.has_value() && *output != FGOutput::DLSSG && *output != FGOutput::NoFG),
+                    danielNr);
                 SpoofHAGS.set_volatile_value(FGInput.value_or_default() == FGInput::NvngxFG ||
                                              FGInput.value_or_default() == FGInput::DLSSG ||
                                              neuralHubFg);
@@ -1283,9 +1348,40 @@ bool Config::Reload(std::filesystem::path iniPath)
             FfxVkPath.set_from_config(readWString("Libraries", "FfxVkPath"));
 
             XeSSLibrary.set_from_config(readWString("Libraries", "XeSSPath"));
-            XeSSLibrary.set_from_config(readWString("Libraries", "XeFGPath"));
-            XeSSLibrary.set_from_config(readWString("Libraries", "XeLLPath"));
+            XeFGLibrary.set_from_config(readWString("Libraries", "XeFGPath"));
+            XeLLLibrary.set_from_config(readWString("Libraries", "XeLLPath"));
             XeSSDx11Library.set_from_config(readWString("Libraries", "XeSSDx11Path"));
+            HelixSRPath.set_from_config(readWString("Libraries", "HelixSRPath"));
+            WrongGpuFfxPath.set_from_config(readWString("Libraries", "WrongGpuFfxPath"));
+            WrongGpuRrModelPath.set_from_config(readWString("Libraries", "WrongGpuRrModelPath"));
+        }
+
+        // PUNKScaler UI & HUD
+        {
+            PunkThemeSlot.set_from_config(readInt("PUNKScaler", "ThemeSlot"));
+            PunkCustomBg.set_from_config(readString("PUNKScaler", "CustomBg"));
+            PunkCustomSurface.set_from_config(readString("PUNKScaler", "CustomSurface"));
+            PunkCustomAccent.set_from_config(readString("PUNKScaler", "CustomAccent"));
+            PunkDockPosition.set_from_config(readInt("PUNKScaler", "DockPosition"));
+            PunkDockPosX.set_from_config(readInt("PUNKScaler", "DockPosX"));
+            PunkDockPosY.set_from_config(readInt("PUNKScaler", "DockPosY"));
+            PunkDockWidth.set_from_config(readInt("PUNKScaler", "DockWidth"));
+            PunkDockHeight.set_from_config(readInt("PUNKScaler", "DockHeight"));
+            PunkWinPosX.set_from_config(readInt("PUNKScaler", "WinPosX"));
+            PunkWinPosY.set_from_config(readInt("PUNKScaler", "WinPosY"));
+            PunkWinWidth.set_from_config(readInt("PUNKScaler", "WinWidth"));
+            PunkWinHeight.set_from_config(readInt("PUNKScaler", "WinHeight"));
+            PunkBgOpacity.set_from_config(readInt("PUNKScaler", "BgOpacity"));
+            PunkUiScale.set_from_config(readInt("PUNKScaler", "UiScale"));
+            PunkCleanView.set_from_config(readBool("PUNKScaler", "CleanView"));
+            PunkHudEnabled.set_from_config(readBool("PUNKScaler", "HudEnabled"));
+            PunkHudDensity.set_from_config(readInt("PUNKScaler", "HudDensity"));
+            PunkHudCorner.set_from_config(readInt("PUNKScaler", "HudCorner"));
+            PunkHudOpacity.set_from_config(readInt("PUNKScaler", "HudOpacity"));
+            PunkHudOffsetX.set_from_config(readInt("PUNKScaler", "HudOffsetX"));
+            PunkHudOffsetY.set_from_config(readInt("PUNKScaler", "HudOffsetY"));
+            PunkHudShowHwSensors.set_from_config(readBool("PUNKScaler", "HudShowHwSensors"));
+            PunkFgBenchSeconds.set_from_config(readInt("PUNKScaler", "FgBenchSeconds"));
         }
 
         // Reading old configs for compatibility reasons
@@ -1391,6 +1487,36 @@ bool Config::SaveIni()
     // Frame Generation
     {
         ini.SetValue("FrameGen", "Enabled", GetBoolValue(Instance()->FGEnabled.value_for_config()).c_str());
+        ini.SetValue("FrameGen", "OpenFGEnabled", GetBoolValue(Instance()->OpenFGEnabled.value_for_config()).c_str());
+        if (auto preset = Instance()->OpenFGPreset.value_for_config(); preset.has_value())
+            ini.SetValue("FrameGen", "OpenFGPreset", *preset == 1 ? "A" : "C");
+        else
+            ini.SetValue("FrameGen", "OpenFGPreset", "auto");
+        ini.SetValue("FrameGen", "OpenFGMaxGenerated", GetIntValue(Instance()->OpenFGMaxGenerated.value_for_config()).c_str());
+        ini.SetValue("FrameGen", "OpenFGOwnPacing", GetBoolValue(Instance()->OpenFGOwnPacing.value_for_config()).c_str());
+        ini.SetValue("FrameGen", "OpenFGMultiplier", GetIntValue(Instance()->OpenFGMultiplier.value_for_config()).c_str());
+        ini.SetValue("FrameGen", "OpenFGAntiLagAt4X", GetBoolValue(Instance()->OpenFGAntiLagAt4X.value_for_config()).c_str());
+        ini.SetValue("FrameGen", "OpenFGFrameBrake", GetIntValue(Instance()->OpenFGFrameBrake.value_for_config()).c_str());
+        ini.SetValue("FrameGen", "OpenFGAllowTearing", GetBoolValue(Instance()->OpenFGAllowTearing.value_for_config()).c_str());
+        ini.SetValue("FrameGen", "OpenFGEvenSpacing", GetBoolValue(Instance()->OpenFGEvenSpacing.value_for_config()).c_str());
+        ini.SetValue("FrameGen", "OpenFGEarlyStart", GetBoolValue(Instance()->OpenFGEarlyStart.value_for_config()).c_str());
+        ini.SetValue("FrameGen", "OpenFGSpacingRatio", GetFloatValue(Instance()->OpenFGSpacingRatio.value_for_config()).c_str());
+        ini.SetValue("FrameGen", "OpenFGBrakeMargin", GetFloatValue(Instance()->OpenFGBrakeMargin.value_for_config()).c_str());
+        ini.SetValue("FrameGen", "OpenFGSharpWarp", GetBoolValue(Instance()->OpenFGSharpWarp.value_for_config()).c_str());
+        ini.SetValue("FrameGen", "OpenFGUiRecompose", GetBoolValue(Instance()->OpenFGUiRecompose.value_for_config()).c_str());
+        ini.SetValue("FrameGen", "OpenFGHdrPQ", GetBoolValue(Instance()->OpenFGHdrPQ.value_for_config()).c_str());
+        ini.SetValue("FrameGen", "OpenFGEstimateCamera",
+                     GetBoolValue(Instance()->OpenFGEstimateCamera.value_for_config()).c_str());
+        ini.SetValue("FrameGen", "OpenFGHdrPaperWhite",
+                     GetFloatValue(Instance()->OpenFGHdrPaperWhite.value_for_config()).c_str());
+        ini.SetValue("FrameGen", "OpenFGCubicWarp", GetBoolValue(Instance()->OpenFGCubicWarp.value_for_config()).c_str());
+        ini.SetValue("FrameGen", "OpenFGReflectionGuard",
+                     GetBoolValue(Instance()->OpenFGReflectionGuard.value_for_config()).c_str());
+        ini.SetValue("FrameGen", "OpenFGFinalImage",
+                     GetBoolValue(Instance()->OpenFGFinalImage.value_for_config()).c_str());
+        ini.SetValue("FrameGen", "OpenFGVulkan", GetBoolValue(Instance()->OpenFGVulkan.value_for_config()).c_str());
+        ini.SetValue("FrameGen", "OpenFGVulkanFinalImage",
+                     GetBoolValue(Instance()->OpenFGVulkanFinalImage.value_for_config()).c_str());
         ini.SetValue("FrameGen", "External",
                      GetBoolValue(Instance()->ExternalFrameGeneration.value_for_config()).c_str());
         ini.SetValue("FrameGen", "DebugView", GetBoolValue(Instance()->FGDebugView.value_for_config()).c_str());
@@ -1417,7 +1543,13 @@ bool Config::SaveIni()
                 FGNvngxReplacementString = "FFX";
             else if (FGNvngxReplacementHeld.value() == FGNvngxReplacement::Combo)
                 FGNvngxReplacementString = "Combo";
+            else if (FGNvngxReplacementHeld.value() == FGNvngxReplacement::OpenFG)
+                FGNvngxReplacementString = "OpenFG";
+            else if (FGNvngxReplacementHeld.value() == FGNvngxReplacement::Custom)
+                FGNvngxReplacementString = Instance()->FGNvngxCustomName.value_or_default();
         }
+        if (FGNvngxReplacementString.empty())
+            FGNvngxReplacementString = "auto";
         ini.SetValue("FrameGen", "FGNvngxReplacement", FGNvngxReplacementString.c_str());
 
         std::optional<int> ftInput;
@@ -1662,6 +1794,10 @@ bool Config::SaveIni()
                      GetBoolValue(Instance()->Fsr4EnableWatermark.value_for_config()).c_str());
         ini.SetValue("FSR", "Fsr4DoNotLoadAmdxc64",
                      GetBoolValue(Instance()->Fsr4DoNotLoadAmdxc64.value_for_config()).c_str());
+        ini.SetValue("FSR", "Fsr4FastShaders",
+                     Instance()->Fsr4FastShaders.value_for_config().value_or("off").c_str());
+        ini.SetValue("Upscalers", "FfxSRProvider",
+                     Instance()->FfxSrVariant.value_for_config().value_or("auto").c_str());
         ini.SetValue("FSR", "FsrNonLinearColorSpace",
                      GetBoolValue(Instance()->FsrNonLinearColorSpace.value_for_config()).c_str());
         ini.SetValue("FSR", "FsrNonLinearPQ", GetBoolValue(Instance()->FsrNonLinearPQ.value_for_config()).c_str());
@@ -1766,6 +1902,10 @@ bool Config::SaveIni()
                          GetFloatValue(Instance()->FfxDenoiserFloorSoftMin.value_for_config()).c_str());
         }
 
+        ini.SetValue("OpenSR", "Enabled", GetBoolValue(Instance()->OpenSrEnabled.value_for_config()).c_str());
+        ini.SetValue("OpenSR", "Preset", Instance()->OpenSrPreset.value_for_config().value_or("auto").c_str());
+        ini.SetValue("OpenSR", "HistoryFilter", GetBoolValue(Instance()->OpenSrHistoryFilter.value_for_config()).c_str());
+        ini.SetValue("OpenSR", "Fast", GetBoolValue(Instance()->OpenSrFast.value_for_config()).c_str());
         ini.SetValue("OpenNR-RR", "Enabled", GetBoolValue(Instance()->OpenNrRrEnabled.value_for_config()).c_str());
         ini.SetValue("OpenNR-RR", "NrOnDenoised",
                      Instance()->OpenNrRrNrOnDenoised.value_for_config().value_or("auto").c_str());
@@ -1774,6 +1914,9 @@ bool Config::SaveIni()
         ini.SetValue("OpenNR-RR", "Mode", Instance()->OpenNrRrMode.value_for_config().value_or("auto").c_str());
         ini.SetValue("OpenNR-RR", "Fp8", GetBoolValue(Instance()->OpenNrRrFp8.value_for_config()).c_str());
         ini.SetValue("OpenNR-RR", "Backend", Instance()->OpenNrRrBackend.value_for_config().value_or("auto").c_str());
+        ini.SetValue("OpenNR-RR", "RuntimeVariant",
+                     Instance()->OpenNrRrRuntimeVariant.value_for_config().value_or("auto").c_str());
+        ini.SetValue("FSR-RR", "RrBackend", Instance()->PunkRrEngine.value_for_config().value_or("auto").c_str());
         ini.SetValue("OpenNR-RR", "VkInputLayout", Instance()->OpenNrRrVkInputLayout.value_for_config().value_or("read").c_str());
         ini.SetValue("OpenNR-RR", "UseDisocclusionMask",
                      GetBoolValue(Instance()->OpenNrRrUseDisocclusionMask.value_for_config()).c_str());
@@ -1936,6 +2079,11 @@ bool Config::SaveIni()
         ini.SetValue("DlssNr", "HostComputeBackend",
                      Instance()->HostComputeBackend.value_for_config().value_or("auto").c_str());
         ini.SetValue("DlssNr", "HostZeroCopy", GetBoolValue(Instance()->HostZeroCopy.value_for_config()).c_str());
+        ini.SetValue("DlssNr", "DanielNrModel", Instance()->DanielNrModel.value_for_config().value_or("auto").c_str());
+        ini.SetValue("DlssNr", "NeuralHubFgPreset",
+                     Instance()->NeuralHubFgPreset.value_for_config().value_or("auto").c_str());
+        ini.SetValue("DlssNr", "NeuralHubSrModel",
+                     Instance()->NeuralHubSrModel.value_for_config().value_or("auto").c_str());
         ini.SetValue("DlssNr", "LmxxfDiagnostic",
                      Instance()->LmxxfDiagnostic.value_for_config().value_or("auto").c_str());
         ini.SetValue("DlssNr", "LmxxfFitLarge", GetBoolValue(Instance()->LmxxfFitLarge.value_for_config()).c_str());
@@ -2172,6 +2320,8 @@ bool Config::SaveIni()
         ini.SetValue("NvngxFG", "ShowDebug", GetBoolValue(Instance()->NvngxFGShowDebug.value_for_config()).c_str());
         ini.SetValue("NvngxFG", "DisableHudless",
                      GetBoolValue(Instance()->NvngxFGDisableHudless.value_for_config()).c_str());
+        ini.SetValue("NvngxFG", "SkipHudlessFixup",
+                     GetBoolValue(Instance()->NvngxFGSkipHudlessFixup.value_for_config()).c_str());
     }
 
     // Sharpness
@@ -2208,6 +2358,14 @@ bool Config::SaveIni()
         ini.SetValue("CAS", "UseDASDepthAwareSharpen",
                      GetBoolValue(Instance()->UseDASDepthAwareSharpen.value_for_config()).c_str());
         ini.SetValue("CAS", "DADepthIsLinear", GetBoolValue(Instance()->DADepthIsLinear.value_for_config()).c_str());
+
+        ini.SetValue("CAS", "BabaModel", GetIntValue(Instance()->BabaNeuralModel.value_for_config()).c_str());
+        ini.SetValue("CAS", "BabaEdgeResponse",
+                     GetFloatValue(Instance()->BabaNeuralEdgeResponse.value_for_config()).c_str());
+        ini.SetValue("CAS", "BabaDebugView", GetIntValue(Instance()->BabaNeuralDebugView.value_for_config()).c_str());
+        ini.SetValue("CAS", "OptiSharpenModel", GetIntValue(Instance()->OptiSharpenModel.value_for_config()).c_str());
+        ini.SetValue("CAS", "OptiSharpenDebugView",
+                     GetIntValue(Instance()->OptiSharpenDebugView.value_for_config()).c_str());
 
         ini.SetValue("CAS", "SharpenerDebug",
                      GetBoolValue(Instance()->MotionSharpnessDebug.value_for_config()).c_str());
@@ -2390,6 +2548,8 @@ bool Config::SaveIni()
         ini.SetValue("Hotfix", "SimulateWaitableObject",
                      GetBoolValue(Instance()->SimulateWaitableObject.value_for_config()).c_str());
         ini.SetValue("Hotfix", "DisableOverlays", GetBoolValue(Instance()->DisableOverlays.value_for_config()).c_str());
+        ini.SetValue("Hotfix", "ResizeReleasedSwapchain",
+                     GetBoolValue(Instance()->ResizeReleasedSwapchain.value_for_config()).c_str());
 
         ini.SetValue("Hotfix", "RoundInternalResolution",
                      GetIntValue(Instance()->RoundInternalResolution.value_for_config()).c_str());
@@ -2596,6 +2756,46 @@ bool Config::SaveIni()
                      wstring_to_string(Instance()->XeLLLibrary.value_for_config_or(L"auto")).c_str());
         ini.SetValue("Libraries", "XeSSDx11Path",
                      wstring_to_string(Instance()->XeSSDx11Library.value_for_config_or(L"auto")).c_str());
+        ini.SetValue("Libraries", "HelixSRPath",
+                     wstring_to_string(Instance()->HelixSRPath.value_for_config_or(L"auto")).c_str());
+        ini.SetValue("Libraries", "WrongGpuFfxPath",
+                     wstring_to_string(Instance()->WrongGpuFfxPath.value_for_config_or(L"auto")).c_str());
+        ini.SetValue("Libraries", "WrongGpuRrModelPath",
+                     wstring_to_string(Instance()->WrongGpuRrModelPath.value_for_config_or(L"auto")).c_str());
+    }
+
+    // PUNKScaler UI & HUD
+    {
+        ini.SetValue("PUNKScaler", "RrEngine", Instance()->PunkRrEngine.value_for_config().value_or("auto").c_str());
+        ini.SetValue("PUNKScaler", "ThemeSlot", GetIntValue(Instance()->PunkThemeSlot.value_for_config()).c_str());
+        ini.SetValue("PUNKScaler", "CustomBg", Instance()->PunkCustomBg.value_for_config().value_or("#0D0D0D").c_str());
+        ini.SetValue("PUNKScaler", "CustomSurface",
+                     Instance()->PunkCustomSurface.value_for_config().value_or("#171717").c_str());
+        ini.SetValue("PUNKScaler", "CustomAccent",
+                     Instance()->PunkCustomAccent.value_for_config().value_or("#C86428").c_str());
+        ini.SetValue("PUNKScaler", "DockPosition",
+                     GetIntValue(Instance()->PunkDockPosition.value_for_config()).c_str());
+        ini.SetValue("PUNKScaler", "DockPosX", GetIntValue(Instance()->PunkDockPosX.value_for_config()).c_str());
+        ini.SetValue("PUNKScaler", "DockPosY", GetIntValue(Instance()->PunkDockPosY.value_for_config()).c_str());
+        ini.SetValue("PUNKScaler", "DockWidth", GetIntValue(Instance()->PunkDockWidth.value_for_config()).c_str());
+        ini.SetValue("PUNKScaler", "DockHeight", GetIntValue(Instance()->PunkDockHeight.value_for_config()).c_str());
+        ini.SetValue("PUNKScaler", "WinPosX", GetIntValue(Instance()->PunkWinPosX.value_for_config()).c_str());
+        ini.SetValue("PUNKScaler", "WinPosY", GetIntValue(Instance()->PunkWinPosY.value_for_config()).c_str());
+        ini.SetValue("PUNKScaler", "WinWidth", GetIntValue(Instance()->PunkWinWidth.value_for_config()).c_str());
+        ini.SetValue("PUNKScaler", "WinHeight", GetIntValue(Instance()->PunkWinHeight.value_for_config()).c_str());
+        ini.SetValue("PUNKScaler", "BgOpacity", GetIntValue(Instance()->PunkBgOpacity.value_for_config()).c_str());
+        ini.SetValue("PUNKScaler", "UiScale", GetIntValue(Instance()->PunkUiScale.value_for_config()).c_str());
+        ini.SetValue("PUNKScaler", "CleanView", GetBoolValue(Instance()->PunkCleanView.value_for_config()).c_str());
+        ini.SetValue("PUNKScaler", "HudEnabled", GetBoolValue(Instance()->PunkHudEnabled.value_for_config()).c_str());
+        ini.SetValue("PUNKScaler", "HudDensity", GetIntValue(Instance()->PunkHudDensity.value_for_config()).c_str());
+        ini.SetValue("PUNKScaler", "HudCorner", GetIntValue(Instance()->PunkHudCorner.value_for_config()).c_str());
+        ini.SetValue("PUNKScaler", "HudOpacity", GetIntValue(Instance()->PunkHudOpacity.value_for_config()).c_str());
+        ini.SetValue("PUNKScaler", "HudOffsetX", GetIntValue(Instance()->PunkHudOffsetX.value_for_config()).c_str());
+        ini.SetValue("PUNKScaler", "HudOffsetY", GetIntValue(Instance()->PunkHudOffsetY.value_for_config()).c_str());
+        ini.SetValue("PUNKScaler", "HudShowHwSensors",
+                     GetBoolValue(Instance()->PunkHudShowHwSensors.value_for_config()).c_str());
+        ini.SetValue("PUNKScaler", "FgBenchSeconds",
+                     GetIntValue(Instance()->PunkFgBenchSeconds.value_for_config()).c_str());
     }
 
     // Old configs, just delete them
@@ -2603,6 +2803,7 @@ bool Config::SaveIni()
         ini.Delete("FSR", "Fsr4ForceEnableInt8");
         ini.Delete("FSR", "Fsr4ForceModel");
         ini.Delete("Nukems", "MakeDepthCopy", true);
+        ini.Delete("PUNKScaler", "MfgLowLatency", true);
     }
 
     return WriteIni();
@@ -2756,6 +2957,10 @@ bool Config::IsFGEnabled() const
     // Force DMFG overrides the FG mode
     if (FGDLSSGForceDMFG.value_or_default() && State::Instance().activeFgOutput == FGOutput::DLSSG)
         return true;
+
+    // OpenFG on the FSR FG swapchain has its own switch; on the game's DLSS-FG the game's own switch rules
+    if (State::Instance().openFgActive && State::Instance().activeFgOutput == FGOutput::FSRFG)
+        return OpenFGEnabled.value_or_default();
 
     if (FGFollowsGame())
         return State::Instance().dlssgInputGameEnabled;

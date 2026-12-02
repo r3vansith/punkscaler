@@ -46,12 +46,12 @@ void FpsLimiter::sleep(std::optional<uint32_t> frame_id)
 
 void FpsLimiter::set_marker(IUnknown* pDevice, const MarkerParams& marker_params)
 {
-    if (marker_params.marker_type != MarkerType::SIMULATION_START)
-        return;
+    if (marker_params.marker_type == MarkerType::SIMULATION_START)
+    {
+        simulation_framecount++;
 
-    simulation_framecount++;
-
-    // Only when the game doesn't send sleep calls
-    if (last_sleep_framecount + sleep_call_timeout < simulation_framecount)
-        limit();
+        // Only when the game doesn't send sleep calls
+        if (last_sleep_framecount + sleep_call_timeout < simulation_framecount)
+            limit();
+    }
 };

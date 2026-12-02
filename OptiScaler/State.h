@@ -60,7 +60,8 @@ enum class FGOutput : uint32_t
     FSRFG,
     DLSSG,
     XeFG,
-    Reprojection
+    Reprojection,
+    OpenFG // runs as FSRFG (FFX swapchain and pacing), the OpenFG runtime generates the frames
 };
 
 template <> struct EnumConfig<FGOutput>
@@ -73,6 +74,7 @@ template <> struct EnumConfig<FGOutput>
         { FGOutput::DLSSG, "DLSSG" },
         { FGOutput::XeFG, "XeFG" },
         { FGOutput::Reprojection, "Reprojection" },
+        { FGOutput::OpenFG, "OpenFG" },
     };
 };
 
@@ -83,6 +85,18 @@ enum class FGNvngxReplacement : uint32_t
     Arturs,
     FFX,
     Combo,
+    Custom,
+    OpenFG, // OpenFgRuntime.dll as the DLSS-FG provider under Streamline's pacing (MFG)
+};
+
+enum class PunkRrEngine : uint32_t
+{
+    Auto = 0,
+    OpenRR,
+    FsrRR,
+    AmdnrDenoiser,
+    WrongGPU,
+    DlssD,
 };
 
 enum class WorkingMode : uint32_t
@@ -211,8 +225,14 @@ class State
     FGInput activeFgInput = FGInput::NoFG;
     bool externalFrameGeneration = false; // startup-only: do not switch hook ownership live
     FGOutput activeFgOutput = FGOutput::NoFG;
+    // OpenFG generates: in the FSR FG callback (activeFgOutput FSRFG) or as the DLSS-FG provider (activeFgNvngx OpenFG)
+    bool openFgActive = false;
     // This should be set to a non-None value only if all other requirements are met and nvngx can be used
     FGNvngxReplacement activeFgNvngx = FGNvngxReplacement::None;
+    std::string activeFgNvngxCustomName;
+    PunkRrEngine activePunkRrEngine = PunkRrEngine::Auto;
+    bool wrongGpuRrBlocked = false;
+    std::string wrongGpuRrStatus;
 
     // Streamline FG inputs
     Sl_Inputs slFGInputs = {};
@@ -244,6 +264,7 @@ class State
     std::wstring NVNGX_ApplicationDataPath;
     std::string NVNGX_ProjectId;
     NVSDK_NGX_Version NVNGX_Version {};
+    NVSDK_NGX_FeatureCommonInfo NVNGX_FeatureInfoStorage {};
     const NVSDK_NGX_FeatureCommonInfo* NVNGX_FeatureInfo = nullptr;
     std::vector<std::wstring> NVNGX_FeatureInfo_Paths;
     NVSDK_NGX_LoggingInfo NVNGX_Logger { nullptr, NVSDK_NGX_LOGGING_LEVEL_OFF, false };
@@ -321,6 +342,9 @@ class State
     // slInit kept the game's own DLSS-G (NeuralHub's NGX host serves DLSS-FG)
     bool gameDlssgNative = false;
     int dlssgDetectedInterpolationCount = 0;
+    std::atomic<int> dlssgActualPresentedFrames { 0 };
+    std::atomic<double> dlssgActualPresentedAtMs { 0.0 };
+    std::atomic<uint64_t> nvngxFgRealFrameCounter { 0 };
 
     // What the game requested from DLSSG when it's used as FG Input
     // This might need to get moved to Sl_Inputs

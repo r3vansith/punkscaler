@@ -54,6 +54,8 @@ MonitorInfo GetMonitorInfoForWindow(HWND hwnd);
 MonitorInfo GetMonitorInfoForOutput(IDXGIOutput* pOutput);
 int GetActiveRefreshRate(HWND hwnd);
 bool CheckForRealObject(std::string functionName, IUnknown* pObject, IUnknown** ppRealObject);
+// Original object behind a ReShade 6.7+ proxy with a reference, nullptr when it isn't one
+IUnknown* GetReShadeOriginal(IUnknown* pObject);
 void GetDeviceRemovedReason(ID3D11Device* pDevice);
 void GetDeviceRemovedReason(ID3D12Device* pDevice);
 void LogDred(ID3D12Device* pDevice);

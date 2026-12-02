@@ -117,7 +117,8 @@ bool StageCarriesTheModel();
 // exact at the finished frame. Called at tag time.
 
 // The settings panel, drawn inside OptiScaler's menu.
-void RenderMenu(::Config* config, float menuResScale);
+void RenderMenu(::Config* config, float menuResScale, bool embeddedInPunkMenu = false, bool* outChanged = nullptr,
+                bool* outNeedsRestart = nullptr);
 void RenderBasicMenu(::Config* config);
 
 // Clears the session failure latch, so a failure caused by transient thrash does not cost a restart.

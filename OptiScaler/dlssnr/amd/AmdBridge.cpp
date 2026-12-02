@@ -496,22 +496,55 @@ std::filesystem::path LibraryFolder()
 }
 bool HostKeptOnHip(const std::string& backend) { return _stricmp(backend.c_str(), "HIP") == 0; }
 bool HostKeptOnHip() { return HostKeptOnHip(Config::Instance()->HostComputeBackend.value_or_default()); }
+static bool IsNeuralHubHostBuild(const char* build)
+{
+    return build && (std::strcmp(build, "0.8.0") == 0 || std::strcmp(build, "0.9.0") == 0);
+}
+static bool IsNeuralHub090OrNewer(const char* build)
+{
+    return build && std::strcmp(build, "0.9.0") == 0;
+}
+static const char* DetectNeuralHubBuild(const std::filesystem::path& dir)
+{
+    std::error_code ec;
+    // Prefer pass1 on disk so replacing dlssnr_amd_pass1.dll immediately reflects the new build before host recopy.
+    if (const char* passBuild = RuntimeName(); IsNeuralHubHostBuild(passBuild))
+        return passBuild;
+    const auto hostDll = dir / L"dlssnr_amd_host" / L"neuralhub_host.dll";
+    if (std::filesystem::exists(hostDll, ec))
+    {
+        if (const char* hostBuild = AmdPreSr::IdentifyRuntimeName(hostDll); IsNeuralHubHostBuild(hostBuild))
+            return hostBuild;
+        return "0.8.0";
+    }
+    return nullptr;
+}
+const char* NeuralHubBuildVersion() { return DetectNeuralHubBuild(Directory()); }
+bool NeuralHubSupportsDmfg() { return IsNeuralHub090OrNewer(NeuralHubBuildVersion()); }
+bool NeuralHubSupportsNativeD3d12Nr() { return IsNeuralHub090OrNewer(NeuralHubBuildVersion()); }
 bool NeuralHubFgInstalled(const std::filesystem::path& library, const std::string& backend, bool dlssgOutput,
                           bool otherFgOutput, bool danielNr)
 {
     // Another FG picked as the output (XeFG, FSR FG): NeuralHub's DLSS-FG would take the game's frames from it
-    if (HostKeptOnHip(backend) || otherFgOutput)
-        return false;
-    // With danielblnc's NR the game's own nvngx_dlssg.dll does not count: the FG would take its NR away.
-    if (danielNr && !dlssgOutput && _stricmp(backend.c_str(), "D3D12") != 0)
+    if (otherFgOutput)
         return false;
     std::error_code ec;
     const auto dir = Directory();
     const auto host = dir / L"dlssnr_amd_host";
-    // dlssnr_amd_host\ is made when the host first loads: before that, danielblnc 0.8.0 beside OptiScaler is the host
-    const char* build = std::filesystem::exists(host / L"neuralhub_host.dll", ec) ? "0.8.0" : RuntimeName();
-    return build && std::strcmp(build, "0.8.0") == 0 &&
-           (std::filesystem::exists(host / L"nvngx_dlssg.dll", ec) ||
+    const char* build = DetectNeuralHubBuild(dir);
+    if (!IsNeuralHubHostBuild(build))
+        return false;
+    const bool is090 = IsNeuralHub090OrNewer(build);
+    // 0.8.0: HostComputeBackend=HIP keeps NR on HIP and turns FG off; with danielNr only explicit FGOutput=dlssg
+    // or Backend=D3D12 arms FG. On 0.9.0 (pure D3D12), NR and DLSS-FG coexist on D3D12 cleanly.
+    if (!is090)
+    {
+        if (HostKeptOnHip(backend))
+            return false;
+        if (danielNr && !dlssgOutput && _stricmp(backend.c_str(), "D3D12") != 0)
+            return false;
+    }
+    return (std::filesystem::exists(host / L"nvngx_dlssg.dll", ec) ||
             std::filesystem::exists(library / L"nvngx_dlssg.dll", ec) ||
             std::filesystem::exists(dir / L"nvngx_dlssg.dll", ec));
 }
@@ -524,12 +557,27 @@ bool HostD3d12Supported(const LUID* luid)
                 gen = gpu.amdHwGeneration;
     return gen == device_info::HwGeneration::kUndefinedGeneration || gen >= device_info::HwGeneration::kGfx11;
 }
+bool NeuralHubFgFilesOnDisk()
+{
+    std::error_code ec;
+    const auto dir = Directory();
+    const auto host = dir / L"dlssnr_amd_host";
+    const auto library = LibraryFolder();
+    const char* build = DetectNeuralHubBuild(dir);
+    return IsNeuralHubHostBuild(build) &&
+           (std::filesystem::exists(host / L"nvngx_dlssg.dll", ec) ||
+            std::filesystem::exists(library / L"nvngx_dlssg.dll", ec) ||
+            std::filesystem::exists(dir / L"nvngx_dlssg.dll", ec));
+}
 bool NeuralHubFgFilesInstalled()
 {
-    // The INI's own FGOutput, read once: a volatile override or a menu change mid-game does not move the host.
+    // The INI's own FGOutput / FGNvngxReplacement, read once: a volatile override or a menu change mid-game does not move the host.
     static const auto output = Config::Instance()->FGOutput.value_for_config_ignore_default();
-    static const bool dlssgOutput = output == FGOutput::DLSSG;
-    static const bool otherFgOutput = output.has_value() && *output != FGOutput::DLSSG && *output != FGOutput::NoFG;
+    static const auto replacement = Config::Instance()->FGNvngxReplacement.value_for_config_ignore_default();
+    static const bool hasCustomNgxFg = replacement.has_value() && *replacement != FGNvngxReplacement::None;
+    static const bool dlssgOutput = output == FGOutput::DLSSG && !hasCustomNgxFg;
+    static const bool otherFgOutput =
+        hasCustomNgxFg || (output.has_value() && *output != FGOutput::DLSSG && *output != FGOutput::NoFG);
     return NeuralHubFgInstalled(LibraryFolder(), Config::Instance()->HostComputeBackend.value_or_default(),
                                 dlssgOutput, otherFgOutput,
                                 DlssNr::Backend::ActiveKindFromConfig() == DlssNr::Backend::Kind::Daniel);
@@ -537,7 +585,11 @@ bool NeuralHubFgFilesInstalled()
 bool NeuralHubFgInstalled() { return NeuralHubFgFilesInstalled() && HostD3d12Supported(); }
 bool NeuralHubFgServed()
 {
-    return (State::Instance().NeuralHubArmOk && State::Instance().NVNGX_DLSSG_Path.has_value() && !HostKeptOnHip()) ||
+    // OpenFG is the DLSS-FG provider (or the FG) this session
+    if (State::Instance().openFgActive)
+        return false;
+    const bool hipBlocked = HostKeptOnHip() && !NeuralHubSupportsNativeD3d12Nr();
+    return (State::Instance().NeuralHubArmOk && State::Instance().NVNGX_DLSSG_Path.has_value() && !hipBlocked) ||
            NeuralHubFgInstalled();
 }
 bool HasFiles()
@@ -549,14 +601,15 @@ bool HasFiles()
     std::error_code ec;
     const auto dir = Directory();
     const auto active = DlssNr::Backend::ActiveKindFromConfig();
+    if (active == DlssNr::Backend::Kind::Off)
+        return false;
     if (active == DlssNr::Backend::Kind::Lmxxf)
         return std::filesystem::exists(dir / DlssNr::Backend::LmxxfRuntimeFile(), ec);
     if (active == DlssNr::Backend::Kind::Mochizuki)
         return std::filesystem::exists(dir / L"MochizukiNrRuntime.dll", ec);
     if (active == DlssNr::Backend::Kind::Daniel)
         return std::filesystem::exists(dir / L"dlssnr_amd_pass1.dll", ec);
-    return std::filesystem::exists(dir / L"LmxxfNrRuntime.dll", ec) ||
-           std::filesystem::exists(dir / L"dlssnr_amd_pass1.dll", ec);
+    return false;
 }
 const char* RuntimeName()
 {
@@ -615,18 +668,19 @@ bool EnsureNgxHost(ID3D12Device* device, ID3D12CommandQueue* q, bool wanted)
     else if (!HasFiles())
         return false;
     const char* build = RuntimeName();
-    if (!build || std::strcmp(build, "0.8.0") != 0)
+    if (!IsNeuralHubHostBuild(build))
         return false;
     if (!IsAmd(device))
         return false;
     if (hostOnly && !wanted)
     {
         const auto upscaler = Config::Instance()->Dx12Upscaler.value_for_config();
-        if (!(upscaler == Upscaler::DLSS || upscaler == Upscaler::DLSSD) && !NeuralHubFgInstalled())
+        const bool wantDlssD = _stricmp(Config::Instance()->PunkRrEngine.value_or_default().c_str(), "dlss-d") == 0;
+        if (!(upscaler == Upscaler::DLSS || upscaler == Upscaler::DLSSD) && !wantDlssD && !NeuralHubFgInstalled())
         {
             if (!ngxHostDeferred.exchange(true, std::memory_order_relaxed))
                 LOG_INFO("AMD neural: NrBackend={}; danielblnc {} host not loaded, neither its DLSS nor its DLSS-FG was "
-                         "asked for (picking DLSS in the menu loads it)",
+                         "asked for (picking DLSS/DLSS-D in the menu loads it)",
                          Config::Instance()->NrBackend.value_or_default(), build);
             return false;
         }
@@ -726,8 +780,7 @@ bool NgxHostInstalled()
         return true;
     if (IdentifyGpu::getPrimaryGpu().vendorId != VendorId::AMD)
         return false;
-    const char* build = RuntimeName();
-    return build && std::strcmp(build, "0.8.0") == 0;
+    return IsNeuralHubHostBuild(RuntimeName());
 }
 bool EnsureNgxHostForInterop()
 {

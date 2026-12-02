@@ -8,6 +8,7 @@
 #include <string>
 #include <algorithm>
 #include <cctype>
+#include <mutex>
 #include <misc/IdentifyGpu.h>
 
 typedef HRESULT (*PFN_GetDesc)(IDXGIAdapter* This, DXGI_ADAPTER_DESC* pDesc);
@@ -34,7 +35,10 @@ inline static bool IsUnspoofedCaller(const std::string& caller)
 {
     const auto lower = toLower(caller);
     return lower == "vulkan-1.dll" || lower == "amdvlk64.dll" || lower == "dxgi.dll" || lower == "d3d12.dll" ||
-           lower == "d3d12core.dll" || lower == "neuralhub_host.dll" || lower.starts_with("dlssnr_amd_");
+           lower == "d3d12core.dll" || lower == "neuralhub_host.dll" || lower.starts_with("dlssnr_amd_") ||
+           lower == "wronggpu_rr_provider.dll" || lower == "wronggpu_runtime.dll" ||
+           lower == "openrr-ngx-host.dll" || lower == "libxess_fg.dll" ||
+           lower == "dlssg_to_xefg_intel_is_better.dll";
 }
 
 #pragma region DXGI Adapter methods
@@ -278,65 +282,104 @@ void DxgiSpoofing::AttachToAdapter(IUnknown* unkAdapter)
     if (o_GetDesc != nullptr && o_GetDesc1 != nullptr && o_GetDesc2 != nullptr && o_GetDesc3 != nullptr)
         return;
 
+    static std::mutex s_attachMutex;
+    std::lock_guard<std::mutex> lock(s_attachMutex);
+
+    if (o_GetDesc != nullptr && o_GetDesc1 != nullptr && o_GetDesc2 != nullptr && o_GetDesc3 != nullptr)
+        return;
+
     PVOID* pVTable = *(PVOID**) unkAdapter;
 
     IDXGIAdapter* adapter = nullptr;
-    bool adapterOk = unkAdapter->QueryInterface(__uuidof(IDXGIAdapter), (void**) &adapter) == S_OK;
+    const bool adapterOk = (o_GetDesc == nullptr) &&
+                           (unkAdapter->QueryInterface(__uuidof(IDXGIAdapter), (void**) &adapter) == S_OK);
+    IDXGIAdapter1* adapter1 = nullptr;
+    const bool adapter1Ok = (o_GetDesc1 == nullptr) &&
+                            (unkAdapter->QueryInterface(__uuidof(IDXGIAdapter1), (void**) &adapter1) == S_OK);
+    IDXGIAdapter2* adapter2 = nullptr;
+    const bool adapter2Ok = (o_GetDesc2 == nullptr) &&
+                            (unkAdapter->QueryInterface(__uuidof(IDXGIAdapter2), (void**) &adapter2) == S_OK);
+    IDXGIAdapter4* adapter4 = nullptr;
+    const bool adapter4Ok = (o_GetDesc3 == nullptr) &&
+                            (unkAdapter->QueryInterface(__uuidof(IDXGIAdapter4), (void**) &adapter4) == S_OK);
 
-    DetourTransactionBegin();
+    if (adapter != nullptr)
+        adapter->Release();
+    if (adapter1 != nullptr)
+        adapter1->Release();
+    if (adapter2 != nullptr)
+        adapter2->Release();
+    if (adapter4 != nullptr)
+        adapter4->Release();
+
+    if (!adapterOk && !adapter1Ok && !adapter2Ok && !adapter4Ok)
+        return;
+
+    LONG beginRes = ERROR_INVALID_OPERATION;
+    for (int attempt = 0; attempt < 40; ++attempt)
+    {
+        beginRes = DetourTransactionBegin();
+        if (beginRes == NO_ERROR)
+            break;
+        Sleep(1);
+    }
+    if (beginRes != NO_ERROR)
+    {
+        LOG_ERROR("DetourTransactionBegin error: {:X}", beginRes);
+        return;
+    }
+
     DetourUpdateThread(GetCurrentThread());
 
-    if (o_GetDesc == nullptr && adapterOk)
+    bool attached0 = false;
+    bool attached1 = false;
+    bool attached2 = false;
+    bool attached3 = false;
+
+    if (adapterOk && o_GetDesc == nullptr)
     {
         LOG_DEBUG("Attach to GetDesc");
         o_GetDesc = (PFN_GetDesc) pVTable[8];
         DetourAttach(&(PVOID&) o_GetDesc, hkGetDesc);
+        attached0 = true;
     }
 
-    if (adapter != nullptr)
-        adapter->Release();
-
-    IDXGIAdapter1* adapter1 = nullptr;
-    if (o_GetDesc1 == nullptr && unkAdapter->QueryInterface(__uuidof(IDXGIAdapter1), (void**) &adapter1) == S_OK)
+    if (adapter1Ok && o_GetDesc1 == nullptr)
     {
         LOG_DEBUG("Attach to GetDesc1");
         o_GetDesc1 = (PFN_GetDesc1) pVTable[10];
         DetourAttach(&(PVOID&) o_GetDesc1, hkGetDesc1);
+        attached1 = true;
     }
 
-    if (adapter1 != nullptr)
-        adapter1->Release();
-
-    IDXGIAdapter2* adapter2 = nullptr;
-    if (o_GetDesc2 == nullptr && unkAdapter->QueryInterface(__uuidof(IDXGIAdapter2), (void**) &adapter2) == S_OK)
+    if (adapter2Ok && o_GetDesc2 == nullptr)
     {
         LOG_DEBUG("Attach to GetDesc2");
         o_GetDesc2 = (PFN_GetDesc2) pVTable[11];
         DetourAttach(&(PVOID&) o_GetDesc2, hkGetDesc2);
+        attached2 = true;
     }
 
-    if (adapter2 != nullptr)
-        adapter2->Release();
-
-    IDXGIAdapter4* adapter4 = nullptr;
-    if (o_GetDesc3 == nullptr && unkAdapter->QueryInterface(__uuidof(IDXGIAdapter4), (void**) &adapter4) == S_OK)
+    if (adapter4Ok && o_GetDesc3 == nullptr)
     {
         LOG_DEBUG("Attach to GetDesc3");
         o_GetDesc3 = (PFN_GetDesc3) pVTable[18];
         DetourAttach(&(PVOID&) o_GetDesc3, hkGetDesc3);
+        attached3 = true;
     }
-
-    if (adapter4 != nullptr)
-        adapter4->Release();
 
     auto detourResult = DetourTransactionCommit();
     if (detourResult != NO_ERROR)
     {
         LOG_ERROR("DetourTransactionCommit error: {:X}", detourResult);
-        o_GetDesc = nullptr;
-        o_GetDesc1 = nullptr;
-        o_GetDesc2 = nullptr;
-        o_GetDesc3 = nullptr;
+        if (attached0)
+            o_GetDesc = nullptr;
+        if (attached1)
+            o_GetDesc1 = nullptr;
+        if (attached2)
+            o_GetDesc2 = nullptr;
+        if (attached3)
+            o_GetDesc3 = nullptr;
     }
 }
 

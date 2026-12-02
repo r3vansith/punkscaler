@@ -227,8 +227,12 @@ HRESULT STDMETHODCALLTYPE AmdExtFfxApi::UpdateFfxApiProvider(void* pData, uint32
 
     auto result = amdxcffx64.UpdateFfxApiProvider(pData, dataSizeInBytes, useOptions ? &frameGeneration : nullptr);
 
-    // Result 0x80004002 (E_NOINTERFACE) basically means that amdxcffx64 doesn't have a provider for that effect
-    auto level = SUCCEEDED(result) ? spdlog::level::info : spdlog::level::err;
+    // Result 0x80004002 (E_NOINTERFACE) or 0x80070057 (E_INVALIDARG for Denoiser / RadianceCache) means amdxcffx64 has no driver provider for that effect
+    const bool expectedUnsupported =
+        (result == E_NOINTERFACE) ||
+        ((effectType == FFXStructType::Denoiser || effectType == FFXStructType::RadianceCache) &&
+         result == E_INVALIDARG);
+    auto level = SUCCEEDED(result) ? spdlog::level::info : (expectedUnsupported ? spdlog::level::debug : spdlog::level::err);
     spdlog::log(level, "UpdateFfxApiProvider for: {}, result: 0x{:X}", effect, (UINT) result);
 
     return result;

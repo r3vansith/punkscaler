@@ -759,6 +759,20 @@ Util::MonitorInfo Util::GetMonitorInfoForOutput(IDXGIOutput* pOutput)
     return out;
 }
 
+static constexpr GUID ReShadeUnwrappedObject = {
+    0x7f2c9a11, 0x3b4e, 0x4d6a, { 0x81, 0x2f, 0x5e, 0x9c, 0xd3, 0x7a, 0x1b, 0x42 }
+};
+
+IUnknown* Util::GetReShadeOriginal(IUnknown* pObject)
+{
+    IUnknown* original = nullptr;
+
+    if (pObject == nullptr || pObject->QueryInterface(ReShadeUnwrappedObject, (void**) &original) != S_OK)
+        return nullptr;
+
+    return original;
+}
+
 bool Util::CheckForRealObject(std::string functionName, IUnknown* pObject, IUnknown** ppRealObject)
 {
     // Need to check if this is necessary

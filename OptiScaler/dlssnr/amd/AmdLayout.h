@@ -225,6 +225,15 @@ struct AmdLayout
     // addons (stage 0 phase 4). Host mode has no such detour, and the game's swapchain under Streamline answers no
     // GetDevice(ID3D12CommandQueue), so every present was turned away ("not on our device") until the client called it.
     std::uint32_t swapchainCreated = 0;
+    // 0.9.0 (abi 3) native D3D12 NR engine ("nrdx") — RX 7000/9000 run 100% on D3D12 with zero HIP interop.
+    // Verified by tools/map_neuralhub_090.py against neuralhub_host.dll 0.9.0.
+    std::uint32_t nrdxInit = 0;
+    std::uint32_t nrdxEval = 0;
+    std::uint32_t nrdxShutdown = 0;
+    std::uint32_t nrdxResetHistory = 0;
+    std::uint32_t nrdxStatus = 0;
+    std::uint32_t nrdxModelIndex = 0;
+    std::uint32_t nrdxModelFlag = 0;
 };
 
 // 0.2.17 pass DLL, SHA256 bc97f3b0...
@@ -872,8 +881,74 @@ inline constexpr AmdLayout kAmd080 {
     .swapchainCreated = 0x11f10,
 };
 
+// 0.9.0 runtime (SHA 2a45c7cd), public since 2026-11-18. Compressed with Windows LZMS inside NeuralHub_v0.9.0_setup.exe
+// -> neuralhub.exe (raw 0x13c5f30, 13477078 -> 15692800 bytes). RX 7000/9000 run 100% on D3D12 (zero HIP interop):
+// DLSS-NR runs directly via the nrdx D3D12 engine (Model CC / HT), DLSS-SR adds presets K/J, DLSS-RR fixes
+// transparencies, and DLSS-FG adds Preset C (Lite) + up to 6x MFG & Dynamic MFG.
+// Every RVA below is verified by tools/map_neuralhub_090.py --verify.
+inline constexpr AmdLayout kAmd090 {
+    .name = "0.9.0",
+    .size = 15692800,
+    .sha256 = Sha256FromHex("2a45c7cd9714af30314997574237547f83d58f3b1f0c9bfcec48331f01b40c53"),
+    .d3dCompileIat = 0,
+    .init = 0,
+    .record = 0,
+    .notify = 0x99d0,
+    .shutdown = 0,
+    .trampoline = 0xedc9b8,
+    .device = 0xef0978,
+    .queue = 0xef0980,
+    .tone = 0xedcc4c,
+    .structure = 0xedcc50,
+    .skin = 0xedcc54,
+    .charMask = 0xedcc5c,
+    .toneChannels = 0xedcc60,
+    .scale = 0xedcc58,
+    .style = 0xedcc64,
+    .toneCurve = 0xedcc68,
+    .toneLift = 0xedcc6c,
+    .useGameExposure = 0xedcc70,
+    .abi = 3,
+    .processInit = 0x5edd0,
+    .onceFlag = 0xee0642,
+    .detourAttachEx = 0x1e5ec0,
+    .requestStage = 0x8e8f0,
+    .prepareWeights = 0x16c80,
+    .passCount = 0xedcce0,
+    .passStyle = 0xedcce4,
+    .passStructure = 0xedccf0,
+    .passSkin = 0xedccfc,
+    .passTone = 0xedcd08,
+    .ngxPublishSlot = 0xedca10,
+    .ngxPublishFn = 0x61f0,
+    .ngxPresentFlag = 0xef09d8,
+    .ngxGateSrInit = 0xedcf70,
+    .ngxGateSrGpu = 0xedcf71,
+    .ngxGateSrWeights = 0xedcf48,
+    .ngxGateRrInit = 0xede888,
+    .ngxGateRrGpu = 0xede889,
+    .ngxGateRrWeights = 0xede860,
+    .nrStageCallback = 0x1fc30,
+    .ngxNotifyChain = 0xef09e0,
+    .computeMode = 0,
+    .computeOpen = 0xcf960,
+    .computeState = 0xef0a38,
+    .presentBefore = 0x9b40,
+    .presentCounter = 0xee09d0,
+    .stageDispatch = 0x7e210,
+    .fgMultiFrameCountMax = 0xedee94,
+    .swapchainCreated = 0x9550,
+    .nrdxInit = 0xc670,
+    .nrdxEval = 0xd810,
+    .nrdxShutdown = 0xf370, // vtable +0x10 lifecycle no-op (0xef50 is nrdxPoll(NrdxPollOut*))
+    .nrdxResetHistory = 0xf310,
+    .nrdxStatus = 0xf380,
+    .nrdxModelIndex = 0xedcd2c,
+    .nrdxModelFlag = 0xedcd20,
+};
+
 inline constexpr const AmdLayout* kAmdLayouts[] = { &kAmd0217, &kAmd03,  &kAmd031, &kAmd040, &kAmd041, &kAmd042,
-                                                    &kAmd043,  &kAmd050, &kAmd051, &kAmd060, &kAmd080 };
+                                                    &kAmd043,  &kAmd050, &kAmd051, &kAmd060, &kAmd080, &kAmd090 };
 
 // Compile-time sanity: the hex helper must land on the first/last digest byte
 // of each known runtime. A wrong-length literal already fails Sha256FromHex;
@@ -889,4 +964,5 @@ static_assert(kAmd050.sha256.bytes[0] == 0xcd && kAmd050.sha256.bytes[31] == 0x1
 static_assert(kAmd051.sha256.bytes[0] == 0x49 && kAmd051.sha256.bytes[31] == 0xcd);
 static_assert(kAmd060.sha256.bytes[0] == 0x19 && kAmd060.sha256.bytes[31] == 0x21);
 static_assert(kAmd080.sha256.bytes[0] == 0xbe && kAmd080.sha256.bytes[31] == 0xb8);
+static_assert(kAmd090.sha256.bytes[0] == 0x2a && kAmd090.sha256.bytes[31] == 0x53);
 } // namespace AmdPreSr

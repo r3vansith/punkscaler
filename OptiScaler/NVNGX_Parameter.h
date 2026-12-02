@@ -245,6 +245,7 @@ struct NVNGX_Parameters : public NVSDK_NGX_Parameter
 
     std::vector<std::string> enumerate() const;
     std::vector<NGXPointerParameter> enumeratePointerParameters() const;
+    void CopyFrom(const NVNGX_Parameters& src);
 
   private:
     ankerl::unordered_dense::map<std::string, Parameter> m_values;
@@ -260,6 +261,12 @@ struct NVNGX_Parameters : public NVSDK_NGX_Parameter
  * whether the table should be destroyed when NGX DestroyParameters() is used.
  */
 NVNGX_Parameters* GetNGXParameters(API api, bool isPersistent);
+
+/**
+ * @brief Deep-clones an NGX parameter table into a standalone NVNGX_Parameters instance
+ * (used to recreate NVNGX FG features cleanly during live provider hot-swap).
+ */
+std::unique_ptr<NVNGX_Parameters> CloneNGXParameters(NVSDK_NGX_Parameter* src, API api);
 
 template <typename T, typename Option>
 static bool TryGetToggleableNGXParam(const NVSDK_NGX_Parameter& ngxParams, const char* key, const Option& isEnabled,

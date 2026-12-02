@@ -19,6 +19,13 @@ class RCAS_Vk : public Shader_Vk, public RCAS_Common
     VkPipeline _pipelineDA = VK_NULL_HANDLE;
     VkPipeline _pipelineDASDA = VK_NULL_HANDLE;
 
+    VkPipeline _pipelineBaba = VK_NULL_HANDLE;
+    std::array<VkPipeline, (size_t) OptiVariant::Count> _pipelineOpti {};
+    std::array<bool, (size_t) OptiVariant::Count> _optiPipelineFailed {};
+    bool _neuralFallbackLogged = false;
+
+    bool EnsureOptiPipeline(OptiVariant InVariant);
+
     void UpdateDescriptorSet(VkCommandBuffer cmdList, int setIndex, VkImageView inputView, VkImageView motionView,
                              VkImageView outputView);
     void UpdateDescriptorSetDA(VkDescriptorSet descriptorSet, VkBuffer constantBuffer, VkImageView inputView,
@@ -26,6 +33,10 @@ class RCAS_Vk : public Shader_Vk, public RCAS_Common
 
     bool DispatchRCAS(VkCommandBuffer InCmdList, RcasConstants InConstants, const VkImageInfo& InResourceInfo,
                       const VkImageInfo& InMotionVectorsInfo, const VkImageInfo& OutResourceInfo);
+
+    bool DispatchNeural(SharpenShader InShader, OptiVariant InVariant, VkCommandBuffer InCmdList,
+                        RcasConstants InConstants, const VkImageInfo& InResourceInfo,
+                        const VkImageInfo& InMotionVectorsInfo, const VkImageInfo& OutResourceInfo);
 
     // Merged Dispatch for DA and DASDA
     bool DispatchDepthAdaptive(VkCommandBuffer InCmdList, RcasConstants InConstants, const VkImageInfo& InResourceInfo,

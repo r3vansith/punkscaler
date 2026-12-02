@@ -426,6 +426,13 @@ class Config
     // network inline on the game's queue (the inline wait); false copies the inputs and runs the network
     // asynchronously (no inline wait, no same-frame result, but no spin/staging deadlock either). Restart.
     CustomOptional<bool> HostZeroCopy { true };
+    // NeuralHub 0.9.0+ options written into dlssnr_amd_host\neuralhub.ini (and read live for nrdx NR).
+    // DanielNrModel: "CC" (default, 40-80% faster) or "HT".
+    CustomOptional<std::string> DanielNrModel { "CC" };
+    // NeuralHubFgPreset: "Auto", "C" (Lite, 100% faster in 0.9.0), "A", "B".
+    CustomOptional<std::string> NeuralHubFgPreset { "Auto" };
+    // NeuralHubSrModel: "Auto" (picks K/M/L per mode like NVIDIA), "K", "J", "M", "L".
+    CustomOptional<std::string> NeuralHubSrModel { "Auto" };
     // lmxxf diagnostics: original/copy-current/staging-current/staging-previous,
     // proxy-original/split-original (NO NR). off requires a same-frame boundary. Restart to change.
     CustomOptional<std::string> LmxxfDiagnostic { "off" };
@@ -947,6 +954,16 @@ class Config
     CustomOptional<bool> UseDASDepthAwareSharpen { false };
     CustomOptional<bool> DADepthIsLinear { false };
 
+    // BaBa Neural Sharpening
+    CustomOptional<int> BabaNeuralModel { 0 };             // 0 = Model A (standard), 1 = Model B (edge-enhanced)
+    CustomOptional<float> BabaNeuralEdgeResponse { 0.0f }; // -1 smooth edges, +1 enhance edges
+    CustomOptional<int> BabaNeuralDebugView { 0 };         // 0 = normal, 1 = sharpening map, 2 = residual map
+
+    // OptiSharpen
+    // 0 / 1 = Natural / Crisp D10, 2 / 3 the same in fp16 packed (own pipeline)
+    CustomOptional<int> OptiSharpenModel { 3 };
+    CustomOptional<int> OptiSharpenDebugView { 0 }; // 0 = normal, 1 = sharpening map, 2 = change magnitude
+
     // MAS
     CustomOptional<bool> MotionSharpnessEnabled { false };
     CustomOptional<bool> MotionSharpnessDebug { false };
@@ -1058,6 +1075,7 @@ class Config
     // Hotfixes
     CustomOptional<bool> CheckForUpdate { true };
     CustomOptional<bool, SoftDefault> DisableOverlays { false };
+    CustomOptional<bool> ResizeReleasedSwapchain { true };
 
     CustomOptional<bool> SimulateWaitableObject { false };
 
@@ -1141,6 +1159,10 @@ class Config
     // what runs the network: auto (D3D12 in the game's own command list when the runtime's check passes, otherwise
     // Vulkan), d3d12 or vulkan; read when the runtime is created
     CustomOptional<std::string> OpenNrRrBackend { "auto" };
+    // OpenRR runtime DLL variant: auto (0.1.7plus if present else official), 0.1.7plus, or official
+    CustomOptional<std::string> OpenNrRrRuntimeVariant { "auto" };
+    // Unified Ray Reconstruction engine selector (auto, openrr, fsr-rr, amdnr, wronggpu, dlss-d)
+    CustomOptional<std::string> PunkRrEngine { "auto" };
     // Vulkan games: the layout the game keeps the guides in at the evaluate (read = SHADER_READ_ONLY_OPTIMAL, as NGX
     // takes them; general = GENERAL)
     CustomOptional<std::string> OpenNrRrVkInputLayout { "read" };
@@ -1159,6 +1181,16 @@ class Config
     CustomOptional<bool> OpenNrRrUseDepthOfFieldGuide { true };
     CustomOptional<bool> OpenNrRrUseReflectionMotionVectors { true };
     CustomOptional<bool> OpenNrRrUseLayerOpacityAndMotion { true };
+
+    // OpenSR: DLSS Super Resolution (presets K, L, M) on AMD (OpenSrRuntime.dll), D3D12, RDNA4. Off by default: when on, a DLSS
+    // SR request runs it where the runtime takes the GPU and an nvngx_dlss.dll it knows, FSR otherwise
+    CustomOptional<bool> OpenSrEnabled { false };
+    // K, L or M; the menu switches it live (the feature is recreated)
+    CustomOptional<std::string> OpenSrPreset { "K" };
+    // L and M: the history textures filtered as the RTX does (measured, closer to NVIDIA's image) or the earlier,
+    // cheaper approximation (about 0.4 ms less at 1080p Quality on an RX 9070 XT)
+    CustomOptional<bool> OpenSrHistoryFilter { false };
+    CustomOptional<bool> OpenSrFast { true };
 
     // FSR-RR
     CustomOptional<int> FfxDenoiserIndex { 0 };
@@ -1396,6 +1428,66 @@ class Config
     // OptiFG
     // Unset (auto) follows the game's DLSSG state when FG Input is DLSSG, use IsFGEnabled() to read
     CustomOptional<bool, SoftDefault> FGEnabled { false };
+    // FGOutput=OpenFG on the FSR FG swapchain (inputs other than the game's DLSS-FG): its own on/off, on by default
+    CustomOptional<bool> OpenFGEnabled { true };
+    CustomOptional<int> OpenFGPreset { 0 }; // OfgPreset: 0 = C (FG Lite), 1 = A
+    // Most generated frames per real one offered to the game as its DLSS-FG: 2 (3X); 3..5 go through Streamline's
+    // own multi frame pacing, which holds the present ~200 ms per real frame on this route (Cyberpunk, RX 9070 XT)
+    CustomOptional<int> OpenFGMaxGenerated { 2 };
+    // With OpenFGMaxGenerated >= 3: OptiScaler presents and paces 4X and up itself (Streamline is told 2X), the
+    // OpenFG pacer under Streamline's swapchain (framegen/openfg/OpenFG_Pacer.h); false = Streamline's own MFG pacing
+    CustomOptional<bool> OpenFGOwnPacing { true };
+    // FG Input Upscaler / FSR FG (OpenFG on the FSR FG swapchain): output frames per real one, 2..6 (2X..6X). 3 and up
+    // at the swapchain's creation put the OpenFG pacer under the FFX swapchain (it presents the frames, FFX only feeds
+    // them); with it there the multiplier changes live, 2X included. Default 2: the FFX swapchain alone, as before
+    CustomOptional<int> OpenFGMultiplier { 2 };
+    // Anti-Lag 2's latency sleep (game thread, frame start) at OpenFG 4X and up: off by default there (test 15: the game
+    // thread stalled ~190 ms every few seconds at 4X with it on)
+    CustomOptional<bool> OpenFGAntiLagAt4X { false };
+    CustomOptional<int> OpenFGFrameBrake { 0 };
+    // Tearing on the pacer's presents (4X+): false = whole frames, the newest at each refresh above the refresh rate
+    CustomOptional<bool> OpenFGAllowTearing { true };
+    // 4X+ pacer: a real frame's span shortened only for a backlog of the pacer's own, not for the GPU still generating
+    // (GPU-bound: even spacing instead of a saw, the real frame a bit later). Read every real frame (live)
+    CustomOptional<bool> OpenFGEvenSpacing { true };
+    // 4X+ pacer: each generated frame marked done on its own, the first one presented as soon as it is done instead of
+    // after the last (the real frame comes (N - 1) x a generated frame's GPU time earlier; same spacing, same image)
+    CustomOptional<bool> OpenFGEarlyStart { true };
+    // 4X+ pacer with OpenFGEvenSpacing: the longest gap per real frame may be this many times the others
+    // (1 = even; 1.5 / 2: the real frame shows ~1 / ~2 ms sooner at 6X/58, a small saw). Read every real frame (live)
+    CustomOptional<float> OpenFGSpacingRatio { 1.0f };
+    // The frame brake's target (OpenFGFrameBrake 1/2): the GPU still busy this long with the previous frame when the
+    // game's next one comes (ms, 0.5..5)
+    CustomOptional<float> OpenFGBrakeMargin { 2.0f };
+    // Sharper generated frames (preset C): where both moved real frames agree, their blend by t without the DLSS-FG
+    // weights that mix the unmoved frames back in (runtime candidate_blend 0.25; no extra cost). Off by default: with a
+    // low base frame rate and fast motion it leaves trails, and it doubles reflections
+    CustomOptional<bool> OpenFGSharpWarp { false };
+    // Generated frames made from the moved HUD-less with the nearer real frame's UI over it (no HUD moving with the
+    // scene, no ghosted counters). Unset = auto: on when the game gives both a HUD-less and a UI texture
+    CustomOptional<bool> OpenFGUiRecompose { false };
+    // HDR (scRGB or HDR10) worked on in PQ as before 2026-11-14 (default: an SDR-like space, better frames)
+    CustomOptional<bool> OpenFGHdrPQ { false };
+    // No camera matrices from the game (FG Input Upscaler / FSR FG): the runtime fits ClipToPrevClip from depth + MVs
+    CustomOptional<bool> OpenFGEstimateCamera { true };
+    // HDR (scRGB / HDR10, SDR-like space): the game's paper white in nits, worked on as SDR white (default 200)
+    CustomOptional<float> OpenFGHdrPaperWhite { 200.0f };
+    // With OpenFGSharpWarp: where the moved frames agree, Catmull-Rom detail of the nearer frame (sharper, ~+0.02 ms at 1080p)
+    CustomOptional<bool> OpenFGCubicWarp { false };
+    // Reflections and other content the game's MVs do not move show once instead of twice: with OpenFGSharpWarp the
+    // areas the DLSS-FG weights turn down as a whole are left to them (runtime candidate_gate 0.02), and where both moved
+    // frames are taken but still differ (a mirror) the nearer one is used (candidate_pick 0.2); read when it is built.
+    // Only with OpenFGSharpWarp on: without it the DLSS-FG chain runs as is
+    CustomOptional<bool> OpenFGReflectionGuard { true };
+    // OpenFG with final-image NR (PresentWithoutUpscaler, games without an upscaler): FSR FG's swapchain takes the
+    // optical-flow motion and depth XeFG gets there
+    CustomOptional<bool> OpenFGFinalImage { false };
+    // OpenFG on the FSR FG swapchain of a Vulkan game (the game's device gets the runtime's features; OpenFGMultiplier
+    // 3..6 at its creation: OpenFG_VkMulti presents the extra frames between FFX's presents); off = FSR FG
+    CustomOptional<bool> OpenFGVulkan { false };
+    // OpenFG with final-image NR in a Vulkan game (OpenFGFinalImage too): a D3D12 child window over the game's, its
+    // frames presented and paced by the OpenFG pacer (2X..6X with OpenFGMultiplier)
+    CustomOptional<bool> OpenFGVulkanFinalImage { false };
     CustomOptional<bool> FGUseMutexForSwapchain { true };
     CustomOptional<bool> FGMakeMVCopy { true };
     CustomOptional<bool> FGMakeDepthCopy { true };
@@ -1533,6 +1625,7 @@ class Config
     CustomOptional<uint32_t> NvngxFGDispatchFlags { 0x10000000 }; // IGNORE_UI_TEXTURE
     CustomOptional<bool> NvngxFGShowDebug { false };
     CustomOptional<bool> NvngxFGDisableHudless { false };
+    CustomOptional<bool> NvngxFGSkipHudlessFixup { false };
 
     // fakenvapi
     CustomOptional<bool, SoftDefault> UseFakenvapi { true };
@@ -1573,6 +1666,39 @@ class Config
 
     // Old configs for compat reasons
     CustomOptional<bool, NoDefault> _DONTUSE_Fsr4ForceEnableInt8;
+
+    // PUNKScaler extensions (Custom FG, FSR4Fast/Community, DLSS AMD mods, UI & HUD)
+    CustomOptional<std::string> FGNvngxCustomName { "" };
+    CustomOptional<std::string> Fsr4FastShaders { "off" };
+    CustomOptional<std::string> FfxSrVariant { "default" };
+    CustomOptional<std::wstring, NoDefault> HelixSRPath;
+    CustomOptional<std::wstring, NoDefault> WrongGpuFfxPath;
+    CustomOptional<std::wstring, NoDefault> WrongGpuRrModelPath;
+
+    CustomOptional<int> PunkThemeSlot { 0 }; // 0=Grafito Claro (#3B4252), 1=Naranja (#F97316), 2=Personalizado
+    CustomOptional<std::string> PunkCustomBg { "#0D0D0D" };
+    CustomOptional<std::string> PunkCustomSurface { "#171717" };
+    CustomOptional<std::string> PunkCustomAccent { "#C86428" };
+    CustomOptional<int> PunkDockPosition { 0 }; // 0=Abajo, 1=Arriba
+    CustomOptional<int> PunkDockPosX { -1 };    // -1=default dock X
+    CustomOptional<int> PunkDockPosY { -1 };    // -1=default dock Y
+    CustomOptional<int> PunkDockWidth { 1180 }; // default Resumen width
+    CustomOptional<int> PunkDockHeight { 192 }; // default Resumen height
+    CustomOptional<int> PunkWinPosX { -1 };     // -1=centered X
+    CustomOptional<int> PunkWinPosY { -1 };     // -1=centered Y
+    CustomOptional<int> PunkWinWidth { 780 };   // default Config tabs width
+    CustomOptional<int> PunkWinHeight { 560 };  // default Config tabs height
+    CustomOptional<int> PunkBgOpacity { 96 };   // 65..100
+    CustomOptional<int> PunkUiScale { 100 };    // 80..125
+    CustomOptional<bool> PunkCleanView { true };
+    CustomOptional<bool> PunkHudEnabled { true };
+    CustomOptional<int> PunkHudDensity { 1 };   // 0=Minimo, 1=Compacto, 2=Completo
+    CustomOptional<int> PunkHudCorner { 1 };    // 0=SupIzq, 1=SupDer, 2=InfIzq, 3=InfDer
+    CustomOptional<int> PunkHudOpacity { 88 };  // 40..100
+    CustomOptional<int> PunkHudOffsetX { 16 };  // 0..48
+    CustomOptional<int> PunkHudOffsetY { 16 };  // 0..48
+    CustomOptional<bool> PunkHudShowHwSensors { false };
+    CustomOptional<int> PunkFgBenchSeconds { 3 }; // 3 or 5 seconds
 
     bool LoadFromPath(const wchar_t* InPath);
     bool SaveIni();

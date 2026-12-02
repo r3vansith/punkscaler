@@ -15,6 +15,7 @@
 #include <dlssnr/amd/AmdBridge.h>
 #include <dlssnr/amd/AmdPreSr.h>
 #include <dlssnr/amd/Foveation.h>
+#include <dlssnr/submission/CommandListProxy.h>
 #include <dlssnr/submission/SubmissionTls.h>
 
 #include <atomic>
@@ -48,6 +49,16 @@ decltype(&OnrRrGetFp8) s_getFp8 = nullptr;
 decltype(OnrRrApi4::RecordPost) s_recordPost = nullptr;
 // ABI 5: the Vulkan host backend (PrepareVkDevice / FinishVkDevice / RecordVk); null with an older runtime
 OnrRrApi5 s_api5 {};
+// Optional D3D12 lifecycle callbacks exported by OpenNrRrRuntime_0.1.7plus.dll (lock-free atomics for hot path)
+using PFN_OnrRrNotifyD3d12ListReset = void (*)(void* cmdList, void* allocator);
+using PFN_OnrRrNotifyD3d12AllocatorReset = void (*)(void* allocator);
+using PFN_OnrRrNotifyD3d12ListReleased = void (*)(void* cmdList);
+using PFN_OnrRrNotifyD3d12AllocatorReleased = void (*)(void* allocator);
+std::atomic<PFN_OnrRrNotifyD3d12ListReset> s_notifyListReset { nullptr };
+std::atomic<PFN_OnrRrNotifyD3d12AllocatorReset> s_notifyAllocatorReset { nullptr };
+std::atomic<PFN_OnrRrNotifyD3d12ListReleased> s_notifyListReleased { nullptr };
+std::atomic<PFN_OnrRrNotifyD3d12AllocatorReleased> s_notifyAllocatorReleased { nullptr };
+std::string s_loadedVariant;
 bool s_loadTried = false;
 bool s_checked = false;
 bool s_usable = false;
@@ -225,13 +236,44 @@ bool Load()
 
     s_loadTried = true;
 
-    const auto path = Util::DllPath().parent_path() / L"OpenNrRrRuntime.dll";
-    std::error_code ec;
+    const auto dllDir = Util::DllPath().parent_path();
+    const auto optiDir = dllDir / L"OptiScaler";
+    const auto prefVariant = Config::Instance()->OpenNrRrRuntimeVariant.value_or_default();
+    const bool preferOfficial = _stricmp(prefVariant.c_str(), "official") == 0;
 
-    if (!std::filesystem::exists(path, ec))
+    std::vector<std::pair<std::filesystem::path, const char*>> candidates;
+    if (preferOfficial)
     {
-        s_reason = "OpenNrRrRuntime.dll is not in OptiScaler's folder";
-        LOG_INFO("OpenRR: {} ({})", s_reason, wstring_to_string(path.wstring()));
+        candidates.emplace_back(dllDir / L"OpenNrRrRuntime.dll", "official");
+        candidates.emplace_back(optiDir / L"OpenNrRrRuntime.dll", "official");
+        candidates.emplace_back(dllDir / L"OpenNrRrRuntime_0.1.7plus.dll", "0.1.7plus");
+        candidates.emplace_back(optiDir / L"OpenNrRrRuntime_0.1.7plus.dll", "0.1.7plus");
+    }
+    else
+    {
+        candidates.emplace_back(dllDir / L"OpenNrRrRuntime_0.1.7plus.dll", "0.1.7plus");
+        candidates.emplace_back(optiDir / L"OpenNrRrRuntime_0.1.7plus.dll", "0.1.7plus");
+        candidates.emplace_back(dllDir / L"OpenNrRrRuntime.dll", "official");
+        candidates.emplace_back(optiDir / L"OpenNrRrRuntime.dll", "official");
+    }
+
+    std::filesystem::path path;
+    const char* chosenVariant = "";
+    std::error_code ec;
+    for (const auto& [cand, variant] : candidates)
+    {
+        if (std::filesystem::exists(cand, ec))
+        {
+            path = cand;
+            chosenVariant = variant;
+            break;
+        }
+    }
+
+    if (path.empty())
+    {
+        s_reason = "OpenNrRrRuntime.dll / OpenNrRrRuntime_0.1.7plus.dll not found";
+        LOG_INFO("OpenRR: {}", s_reason);
         return false;
     }
 
@@ -303,7 +345,24 @@ bool Load()
     s_recordPost = api4.RecordPost;
     if (has5)
         s_api5 = api5;
-    LOG_INFO("OpenRR: runtime loaded from {} (ABI {})", wstring_to_string(path.wstring()), api.abi_version);
+    s_notifyListReset.store(
+        reinterpret_cast<PFN_OnrRrNotifyD3d12ListReset>(GetProcAddress(module, "OnrRrNotifyD3d12ListReset")),
+        std::memory_order_release);
+    s_notifyAllocatorReset.store(
+        reinterpret_cast<PFN_OnrRrNotifyD3d12AllocatorReset>(GetProcAddress(module, "OnrRrNotifyD3d12AllocatorReset")),
+        std::memory_order_release);
+    s_notifyListReleased.store(
+        reinterpret_cast<PFN_OnrRrNotifyD3d12ListReleased>(GetProcAddress(module, "OnrRrNotifyD3d12ListReleased")),
+        std::memory_order_release);
+    s_notifyAllocatorReleased.store(
+        reinterpret_cast<PFN_OnrRrNotifyD3d12AllocatorReleased>(
+            GetProcAddress(module, "OnrRrNotifyD3d12AllocatorReleased")),
+        std::memory_order_release);
+    s_loadedVariant = chosenVariant;
+    LOG_INFO("OpenRR: runtime loaded from {} (variant={}, ABI {}, d3d12LifecycleHooks={})",
+             wstring_to_string(path.wstring()), s_loadedVariant, api.abi_version,
+             s_notifyListReset.load(std::memory_order_relaxed) != nullptr &&
+                 s_notifyAllocatorReset.load(std::memory_order_relaxed) != nullptr);
     return true;
 }
 
@@ -322,7 +381,11 @@ std::vector<std::pair<const char*, std::wstring>> DlssdCandidates()
     };
 
     std::error_code ec;
-    if (const auto own = Util::DllPath().parent_path() / L"opennr-rr" / L"nvngx_dlssd.dll"; std::filesystem::exists(own, ec))
+    if (const auto ownAmd = Util::DllPath().parent_path() / L"openrr-amd" / L"nvngx_dlssd.dll";
+        std::filesystem::exists(ownAmd, ec))
+        add("openrr-amd folder", ownAmd.wstring());
+    if (const auto own = Util::DllPath().parent_path() / L"opennr-rr" / L"nvngx_dlssd.dll";
+        std::filesystem::exists(own, ec))
         add("opennr-rr folder", own.wstring());
 
     if (const auto& known = State::Instance().NVNGX_DLSSD_Path; known.has_value())
@@ -481,6 +544,42 @@ const char* StateName(uint32_t state)
         return "unknown";
     }
 }
+
+ID3D12GraphicsCommandList* UnwrapNativeCommandList(ID3D12GraphicsCommandList* cmdList)
+{
+    if (cmdList == nullptr)
+        return nullptr;
+
+    // Unwrap OptiScaler's CommandListProxy (including beneath outer wrappers such as sl.interposer.dll)
+    // so OpenRR 0.1.7plus receives the exact native ID3D12GraphicsCommandList* tracked by D3D12_Hooks.
+    DlssNr::Submission::ILogicalCommandList* logical = nullptr;
+    if (SUCCEEDED(cmdList->QueryInterface(__uuidof(DlssNr::Submission::ILogicalCommandList),
+                                          reinterpret_cast<void**>(&logical))) &&
+        logical != nullptr)
+    {
+        ID3D12CommandList* native = logical->UnsplitNativeList();
+        logical->Release();
+        if (native != nullptr)
+        {
+            ID3D12GraphicsCommandList* nativeGfx = nullptr;
+            if (SUCCEEDED(native->QueryInterface(IID_PPV_ARGS(&nativeGfx))) && nativeGfx != nullptr)
+            {
+                nativeGfx->Release();
+                return nativeGfx;
+            }
+            return static_cast<ID3D12GraphicsCommandList*>(native);
+        }
+    }
+
+    ID3D12GraphicsCommandList* canonical = nullptr;
+    if (SUCCEEDED(cmdList->QueryInterface(IID_PPV_ARGS(&canonical))) && canonical != nullptr)
+    {
+        canonical->Release();
+        return canonical;
+    }
+
+    return cmdList;
+}
 } // namespace
 
 namespace OpenNrRr
@@ -577,6 +676,14 @@ void Block(const std::string& why)
     s_usable = false;
 }
 
+void ClearBlock()
+{
+    std::lock_guard lock(s_mutex);
+    s_blocked.clear();
+    s_checked = false;
+    s_usable = false;
+}
+
 bool Info(OnrRrInfo& info)
 {
     std::lock_guard lock(s_mutex);
@@ -625,6 +732,42 @@ void SetInfoContext(void* context)
     s_infoContext = context;
 }
 
+std::string LoadedVariant()
+{
+    std::lock_guard lock(s_mutex);
+    return s_loadedVariant;
+}
+
+bool HasD3d12Direct()
+{
+    std::lock_guard lock(s_mutex);
+    return s_record != nullptr;
+}
+
+void NotifyD3d12ListReset(void* cmdList, void* allocator) noexcept
+{
+    if (auto fn = s_notifyListReset.load(std::memory_order_acquire); fn != nullptr && cmdList != nullptr)
+        fn(cmdList, allocator);
+}
+
+void NotifyD3d12AllocatorReset(void* allocator) noexcept
+{
+    if (auto fn = s_notifyAllocatorReset.load(std::memory_order_acquire); fn != nullptr && allocator != nullptr)
+        fn(allocator);
+}
+
+void NotifyD3d12ListReleased(void* cmdList) noexcept
+{
+    if (auto fn = s_notifyListReleased.load(std::memory_order_acquire); fn != nullptr && cmdList != nullptr)
+        fn(cmdList);
+}
+
+void NotifyD3d12AllocatorReleased(void* allocator) noexcept
+{
+    if (auto fn = s_notifyAllocatorReleased.load(std::memory_order_acquire); fn != nullptr && allocator != nullptr)
+        fn(allocator);
+}
+
 void ClearInfoContext(void* context)
 {
     std::lock_guard lock(s_mutex);
@@ -641,19 +784,37 @@ void ApplyFastMode(void* context)
     s_setFastMode(context, mode == "legacy" ? 0 : mode == "fast" ? 2 : 1);
 
     if (s_setFp8 != nullptr)
-        s_setFp8(context, Config::Instance()->OpenNrRrFp8.value_or_default() ? 1 : 0);
+    {
+        // Only request FP8 kernels when the loaded shader directory actually contains them (*_l8.spv).
+        // OpenRR 0.1.7plus uses precompiled ACO RDNA4 kernels (openrr-amd\aco\gfx1200\) without *_l8.spv.
+        static bool s_fp8ShadersChecked = false;
+        static bool s_fp8ShadersAvailable = false;
+        if (!s_fp8ShadersChecked)
+        {
+            const auto dllRoot = Util::DllPath().parent_path();
+            const auto shaderRoot = (s_loadedVariant == "0.1.7plus") ? (dllRoot / L"openrr-amd" / L"shaders")
+                                                                     : (dllRoot / L"opennr-rr" / L"shaders");
+            std::error_code ec;
+            s_fp8ShadersAvailable = std::filesystem::exists(shaderRoot / L"dec_dfn_64_64_f_l8.spv", ec);
+            s_fp8ShadersChecked = true;
+        }
+        const bool wantFp8 = Config::Instance()->OpenNrRrFp8.value_or_default() && s_fp8ShadersAvailable;
+        s_setFp8(context, wantFp8 ? 1 : 0);
+    }
 }
 
 int FastModeState()
 {
-    if (s_getFastMode == nullptr)
+    std::lock_guard lock(s_mutex);
+    if (s_getFastMode == nullptr || s_infoContext == nullptr)
         return -1;
     return s_getFastMode(s_infoContext);
 }
 
 int Fp8State()
 {
-    if (s_getFp8 == nullptr)
+    std::lock_guard lock(s_mutex);
+    if (s_getFp8 == nullptr || s_infoContext == nullptr)
         return -1;
     return s_getFp8(s_infoContext);
 }
@@ -726,11 +887,9 @@ OpenNrRrFeatureDx12::~OpenNrRrFeatureDx12()
 
     DropStaleJob();
 
-    {
-        std::lock_guard lock(s_mutex);
-        if (s_infoContext == _context)
-            s_infoContext = nullptr;
-    }
+    std::lock_guard lock(s_mutex);
+    if (s_infoContext == _context)
+        s_infoContext = nullptr;
 
     s_api.Destroy(_context);
     _context = nullptr;
@@ -784,7 +943,18 @@ bool OpenNrRrFeatureDx12::InitInternal(ID3D12GraphicsCommandList* InCommandList,
     _maxRenderWidth = RenderWidth();
     _maxRenderHeight = RenderHeight();
 
-    const auto dataDir = (Util::DllPath().parent_path() / L"opennr-rr").wstring();
+    const auto dllRoot = Util::DllPath().parent_path();
+    std::error_code dirEc;
+    std::filesystem::path chosenDataDir = dllRoot / L"opennr-rr";
+    std::filesystem::path chosenLogPath = dllRoot / L"opennr_rr.log";
+    if (s_loadedVariant == "0.1.7plus" && std::filesystem::is_directory(dllRoot / L"openrr-amd", dirEc))
+    {
+        chosenDataDir = dllRoot / L"openrr-amd";
+        chosenLogPath = dllRoot / L"openrr-amd.log";
+    }
+    const auto dataDir = chosenDataDir.wstring();
+    const auto logPath = chosenLogPath.wstring();
+    LOG_INFO("OpenRR: using data_dir '{}' (variant={})", wstring_to_string(dataDir), s_loadedVariant);
     std::wstring dlssd;
     {
         std::lock_guard lock(s_mutex);
@@ -801,6 +971,7 @@ bool OpenNrRrFeatureDx12::InitInternal(ID3D12GraphicsCommandList* InCommandList,
     info.output_height = DisplayHeight();
     info.dlssd_path = dlssd.c_str();
     info.data_dir = dataDir.c_str();
+    info.log_path = logPath.c_str();
     const auto backend = Config::Instance()->OpenNrRrBackend.value_or_default();
     info.backend = _stricmp(backend.c_str(), "vulkan") == 0  ? ONR_RR_BACKEND_CHOICE_VULKAN
                    : _stricmp(backend.c_str(), "d3d12") == 0 ? ONR_RR_BACKEND_CHOICE_D3D12
@@ -811,6 +982,7 @@ bool OpenNrRrFeatureDx12::InitInternal(ID3D12GraphicsCommandList* InCommandList,
         ScopedSkipVulkanHooks skipVulkanHooks {};
         ScopedCreatingD3DDevice creatingDevice {};
         ScopedSkipSpoofingGlobal skipSpoofing {};
+        DlssNr::Submission::SuppressProxyWrap suppressProxyWrap {};
         rc = s_api.Create(&info, &_context);
     }
 
@@ -1312,6 +1484,13 @@ bool OpenNrRrFeatureDx12::EvaluateD3d12(ID3D12GraphicsCommandList* InCommandList
             logical->Release();
     }
 
+    if (edit == ONR_RR_EDIT_OFF)
+        list = UnwrapNativeCommandList(InCommandList);
+
+    if (_frameCount == 0)
+        LOG_INFO("OpenRR: EvaluateD3d12 recording list={:p} (in={:p}, edit={})", (void*) list, (void*) InCommandList,
+                 edit);
+
     OnrRrDenoisedImage image {};
     image.size = sizeof(image);
     // Half floats: half the bytes for every copy of the hop, and a format mochizuki takes as a game's colour.
@@ -1324,9 +1503,18 @@ bool OpenNrRrFeatureDx12::EvaluateD3d12(ID3D12GraphicsCommandList* InCommandList
     if (const int32_t rc = s_record(_context, &frame, list, hop, hop != ONR_RR_EDIT_OFF ? &image : nullptr, &job);
         rc != ONR_RR_OK)
     {
+        // Tolerate brief transient slot saturation (rc == -5) during heavy scene transitions / FG spikes
+        if (rc == -5 && ++_consecutiveBusyFrames <= 5)
+        {
+            if (_consecutiveBusyFrames == 1)
+                LOG_WARN("OpenRR: Record rc=-5 transient slot saturation; skipping frame ({}/5)",
+                         _consecutiveBusyFrames);
+            return true;
+        }
         FallBack(std::format("Record rc={}: {}", rc, RuntimeError()));
         return false;
     }
+    _consecutiveBusyFrames = 0;
 
     if (onOutput)
     {

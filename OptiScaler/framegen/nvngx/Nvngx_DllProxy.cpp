@@ -1,13 +1,14 @@
 #include "pch.h"
 #include "Nvngx_DllProxy.h"
 
+#include <magic_enum.hpp>
 #include <misc/DeferredRelease.h>
 
 NVSDK_NGX_Result Nvngx_DllProxy::D3D12_Init(unsigned long long InApplicationId, const wchar_t* InApplicationDataPath,
                                             ID3D12Device* InDevice, const NVSDK_NGX_FeatureCommonInfo* InFeatureInfo,
                                             NVSDK_NGX_Version InSDKVersion)
 {
-    if (isDx12Available())
+    if (_DLSSG_D3D12_Init != nullptr)
         return _DLSSG_D3D12_Init(InApplicationId, InApplicationDataPath, InDevice, InFeatureInfo, InSDKVersion);
     return NVSDK_NGX_Result_Fail;
 }
@@ -17,22 +18,26 @@ NVSDK_NGX_Result Nvngx_DllProxy::D3D12_Init_Ext(unsigned long long InApplication
                                                 NVSDK_NGX_Version InSDKVersion,
                                                 const NVSDK_NGX_FeatureCommonInfo* InFeatureInfo)
 {
-    if (isDx12Available())
+    if (_DLSSG_D3D12_Init_Ext != nullptr)
         return _DLSSG_D3D12_Init_Ext(InApplicationId, InApplicationDataPath, InDevice, InSDKVersion, InFeatureInfo);
+    if (_DLSSG_D3D12_Init != nullptr)
+        return _DLSSG_D3D12_Init(InApplicationId, InApplicationDataPath, InDevice, InFeatureInfo, InSDKVersion);
     return NVSDK_NGX_Result_Fail;
 }
 
 NVSDK_NGX_Result Nvngx_DllProxy::D3D12_Shutdown()
 {
-    if (isDx12Available())
+    if (_DLSSG_D3D12_Shutdown != nullptr)
         return _DLSSG_D3D12_Shutdown();
     return NVSDK_NGX_Result_Fail;
 }
 
 NVSDK_NGX_Result Nvngx_DllProxy::D3D12_Shutdown1(ID3D12Device* InDevice)
 {
-    if (isDx12Available())
+    if (_DLSSG_D3D12_Shutdown1 != nullptr)
         return _DLSSG_D3D12_Shutdown1(InDevice);
+    if (_DLSSG_D3D12_Shutdown != nullptr)
+        return _DLSSG_D3D12_Shutdown();
     return NVSDK_NGX_Result_Fail;
 }
 
@@ -40,8 +45,10 @@ NVSDK_NGX_Result Nvngx_DllProxy::D3D12_GetScratchBufferSize(NVSDK_NGX_Feature In
                                                             const NVSDK_NGX_Parameter* InParameters,
                                                             size_t* OutSizeInBytes)
 {
-    if (isDx12Available())
+    if (_DLSSG_D3D12_GetScratchBufferSize != nullptr)
         return _DLSSG_D3D12_GetScratchBufferSize(InFeatureId, InParameters, OutSizeInBytes);
+    if (OutSizeInBytes != nullptr)
+        *OutSizeInBytes = 0;
     return NVSDK_NGX_Result_Fail;
 }
 
@@ -49,7 +56,7 @@ NVSDK_NGX_Result Nvngx_DllProxy::D3D12_CreateFeature(ID3D12GraphicsCommandList* 
                                                      NVSDK_NGX_Feature InFeatureID, NVSDK_NGX_Parameter* InParameters,
                                                      NVSDK_NGX_Handle** OutHandle)
 {
-    if (isDx12Available())
+    if (_DLSSG_D3D12_CreateFeature != nullptr)
     {
         return _DLSSG_D3D12_CreateFeature(InCmdList, InFeatureID, InParameters, OutHandle);
     }
@@ -58,11 +65,15 @@ NVSDK_NGX_Result Nvngx_DllProxy::D3D12_CreateFeature(ID3D12GraphicsCommandList* 
 
 NVSDK_NGX_Result Nvngx_DllProxy::D3D12_ReleaseFeature(NVSDK_NGX_Handle* InHandle)
 {
-    if (isDx12Available())
+    for (size_t i = 0; i < kDepthCopySlots; ++i)
     {
-        DeferredRelease::Release(depthCopy[0]);
-        DeferredRelease::Release(depthCopy[1]);
+        DeferredRelease::Release(depthCopy[i]);
+        depthCopyState[i] = D3D12_RESOURCE_STATE_COMMON;
+    }
+    activeDepthCopy = nullptr;
 
+    if (_DLSSG_D3D12_ReleaseFeature != nullptr)
+    {
         return _DLSSG_D3D12_ReleaseFeature(InHandle);
     }
     return NVSDK_NGX_Result_Fail;
@@ -73,14 +84,17 @@ Nvngx_DllProxy::D3D12_GetFeatureRequirements(IDXGIAdapter* Adapter,
                                              const NVSDK_NGX_FeatureDiscoveryInfo* FeatureDiscoveryInfo,
                                              NVSDK_NGX_FeatureRequirement* OutSupported)
 {
-    if (isDx12Available())
+    if (_DLSSG_D3D12_GetFeatureRequirements != nullptr)
         return _DLSSG_D3D12_GetFeatureRequirements(Adapter, FeatureDiscoveryInfo, OutSupported);
-    return NVSDK_NGX_Result_Fail;
+    return NVSDK_NGX_Result_FAIL_FeatureNotSupported;
 }
 
 static bool CreateBufferResource(ID3D12Device* device, ID3D12Resource* source, D3D12_RESOURCE_STATES initialState,
-                                 ID3D12Resource** target)
+                                 ID3D12Resource** target, bool* outCreated = nullptr)
 {
+    if (outCreated)
+        *outCreated = false;
+
     if (device == nullptr || source == nullptr)
         return false;
 
@@ -122,6 +136,9 @@ static bool CreateBufferResource(ID3D12Device* device, ID3D12Resource* source, D
         return false;
     }
 
+    if (outCreated)
+        *outCreated = true;
+
     LOG_DEBUG("Created new one: {}x{}", inDesc.Width, inDesc.Height);
 
     return true;
@@ -147,7 +164,7 @@ NVSDK_NGX_Result Nvngx_DllProxy::D3D12_EvaluateFeature(ID3D12GraphicsCommandList
                                                        NVSDK_NGX_Parameter* InParameters,
                                                        PFN_NVSDK_NGX_ProgressCallback InCallback)
 {
-    if (isDx12Available())
+    if (_DLSSG_D3D12_EvaluateFeature != nullptr)
     {
         // Frees deferred objects even when presents aren't hooked
         DeferredRelease::Collect();
@@ -155,40 +172,74 @@ NVSDK_NGX_Result Nvngx_DllProxy::D3D12_EvaluateFeature(ID3D12GraphicsCommandList
         // Make a copy of the depth going to the frame generator
         // Fixes an issue with the depth being corrupted on AMD under Windows
         ID3D12Resource* dlssgDepth = nullptr;
+        bool replacedDepthParam = false;
 
         if (Config::Instance()->NvngxFGMakeDepthCopy.value_or_default())
             InParameters->Get("DLSSG.Depth", &dlssgDepth);
 
         if (dlssgDepth)
         {
-            static size_t count = 0;
-            const size_t index = count % 2;
+            uint32_t frameIndex = 1;
+            InParameters->Get("DLSSG.MultiFrameIndex", &frameIndex);
 
-            // Nukem's is expecting D3D12_RESOURCE_STATE_COPY_DEST
-            CreateBufferResource(State::Instance().currentD3D12Device, dlssgDepth, D3D12_RESOURCE_STATE_COPY_DEST,
-                                 &depthCopy[index]);
-
-            if (depthCopy[index])
+            if (frameIndex <= 1 || activeDepthCopy == nullptr)
             {
-                ResourceBarrier(InCmdList, dlssgDepth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                                D3D12_RESOURCE_STATE_COPY_SOURCE);
+                const size_t index = depthCopyIndex % kDepthCopySlots;
+                ++depthCopyIndex;
 
-                InCmdList->CopyResource(depthCopy[index], dlssgDepth);
+                bool created = false;
+                // Nukem's is expecting D3D12_RESOURCE_STATE_COPY_DEST
+                if (CreateBufferResource(State::Instance().currentD3D12Device, dlssgDepth,
+                                         D3D12_RESOURCE_STATE_COPY_DEST, &depthCopy[index], &created) &&
+                    depthCopy[index] != nullptr)
+                {
+                    if (created)
+                        depthCopyState[index] = D3D12_RESOURCE_STATE_COPY_DEST;
+                    else
+                        ResourceBarrier(InCmdList, depthCopy[index], depthCopyState[index],
+                                        D3D12_RESOURCE_STATE_COPY_DEST);
 
-                ResourceBarrier(InCmdList, dlssgDepth, D3D12_RESOURCE_STATE_COPY_SOURCE,
-                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                    ResourceBarrier(InCmdList, dlssgDepth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                    D3D12_RESOURCE_STATE_COPY_SOURCE);
 
-                // cast to make sure it's void*, otherwise dlssg cries
-                InParameters->Set("DLSSG.Depth", (void*) depthCopy[index]);
+                    InCmdList->CopyResource(depthCopy[index], dlssgDepth);
+
+                    ResourceBarrier(InCmdList, dlssgDepth, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+
+                    depthCopyState[index] = D3D12_RESOURCE_STATE_COPY_DEST;
+                    activeDepthCopy = depthCopy[index];
+                }
             }
 
-            count++;
+            if (activeDepthCopy != nullptr)
+            {
+                // cast to make sure it's void*, otherwise dlssg cries
+                InParameters->Set("DLSSG.Depth", (void*) activeDepthCopy);
+                replacedDepthParam = true;
+            }
         }
         else if (!Config::Instance()->NvngxFGMakeDepthCopy.value_or_default())
         {
-            DeferredRelease::Release(depthCopy[0]);
-            DeferredRelease::Release(depthCopy[1]);
+            for (size_t i = 0; i < kDepthCopySlots; ++i)
+            {
+                DeferredRelease::Release(depthCopy[i]);
+                depthCopyState[i] = D3D12_RESOURCE_STATE_COMMON;
+            }
+            activeDepthCopy = nullptr;
         }
+
+        struct ScopedDepthRestore
+        {
+            NVSDK_NGX_Parameter* params;
+            ID3D12Resource* original;
+            bool active;
+            ~ScopedDepthRestore()
+            {
+                if (active && params != nullptr)
+                    params->Set("DLSSG.Depth", (void*) original);
+            }
+        } depthRestore { InParameters, dlssgDepth, replacedDepthParam };
 
         bool showDebug = Config::Instance()->NvngxFGShowDebug.value_or_default();
         uint32_t flags = Config::Instance()->NvngxFGDispatchFlags.value_or_default();
@@ -199,14 +250,19 @@ NVSDK_NGX_Result Nvngx_DllProxy::D3D12_EvaluateFeature(ID3D12GraphicsCommandList
         const auto result = _DLSSG_D3D12_EvaluateFeature(InCmdList, InFeatureHandle, InParameters, InCallback);
         static thread_local int lastCount = -1;
         static thread_local NVSDK_NGX_Result lastResult = NVSDK_NGX_Result_Fail;
+        static thread_local const void* lastProxy = nullptr;
         int count = 0;
         InParameters->Get("DLSSG.MultiFrameCount", &count);
-        if (count != lastCount || result != lastResult)
+        if (count != lastCount || result != lastResult || lastProxy != this)
         {
-            LOG_INFO("DLSSG replacement evaluate: generatedFrames={} result={:X}", count,
-                     static_cast<unsigned>(result));
+            LOG_INFO("DLSSG replacement evaluate [{}]: generatedFrames={} result={:X}",
+                     State::Instance().activeFgNvngx == FGNvngxReplacement::Custom
+                         ? State::Instance().activeFgNvngxCustomName
+                         : std::string(magic_enum::enum_name(State::Instance().activeFgNvngx)),
+                     count, static_cast<unsigned>(result));
             lastCount = count;
             lastResult = result;
+            lastProxy = this;
         }
         return result;
     }
@@ -216,7 +272,7 @@ NVSDK_NGX_Result Nvngx_DllProxy::D3D12_EvaluateFeature(ID3D12GraphicsCommandList
 
 NVSDK_NGX_Result Nvngx_DllProxy::D3D12_PopulateParameters_Impl(NVSDK_NGX_Parameter* InParameters)
 {
-    if (isDx12Available())
+    if (_DLSSG_D3D12_PopulateParameters_Impl != nullptr)
         return _DLSSG_D3D12_PopulateParameters_Impl(InParameters);
     return NVSDK_NGX_Result_Fail;
 }
@@ -227,7 +283,7 @@ NVSDK_NGX_Result Nvngx_DllProxy::VULKAN_Init(unsigned long long InApplicationId,
                                              const NVSDK_NGX_FeatureCommonInfo* InFeatureInfo,
                                              NVSDK_NGX_Version InSDKVersion)
 {
-    if (isVulkanAvailable())
+    if (_DLSSG_VULKAN_Init != nullptr)
         return _DLSSG_VULKAN_Init(InApplicationId, InApplicationDataPath, InInstance, InPD, InDevice, InGIPA, InGDPA,
                                   InFeatureInfo, InSDKVersion);
     return NVSDK_NGX_Result_Fail;
@@ -239,7 +295,7 @@ NVSDK_NGX_Result Nvngx_DllProxy::VULKAN_Init_Ext(unsigned long long InApplicatio
                                                  NVSDK_NGX_Version InSDKVersion,
                                                  const NVSDK_NGX_FeatureCommonInfo* InFeatureInfo)
 {
-    if (isVulkanAvailable())
+    if (_DLSSG_VULKAN_Init_Ext != nullptr)
         return _DLSSG_VULKAN_Init_Ext(InApplicationId, InApplicationDataPath, InInstance, InPD, InDevice, InSDKVersion,
                                       InFeatureInfo);
     return NVSDK_NGX_Result_Fail;
@@ -252,23 +308,28 @@ NVSDK_NGX_Result Nvngx_DllProxy::VULKAN_Init_Ext2(unsigned long long InApplicati
                                                   NVSDK_NGX_Version InSDKVersion,
                                                   const NVSDK_NGX_FeatureCommonInfo* InFeatureInfo)
 {
-    if (isVulkanAvailable())
+    if (_DLSSG_VULKAN_Init_Ext2 != nullptr)
         return _DLSSG_VULKAN_Init_Ext2(InApplicationId, InApplicationDataPath, InInstance, InPD, InDevice, InGIPA,
                                        InGDPA, InSDKVersion, InFeatureInfo);
+    if (_DLSSG_VULKAN_Init != nullptr)
+        return _DLSSG_VULKAN_Init(InApplicationId, InApplicationDataPath, InInstance, InPD, InDevice, InGIPA, InGDPA,
+                                  InFeatureInfo, InSDKVersion);
     return NVSDK_NGX_Result_Fail;
 }
 
 NVSDK_NGX_Result Nvngx_DllProxy::VULKAN_Shutdown()
 {
-    if (isVulkanAvailable())
+    if (_DLSSG_VULKAN_Shutdown != nullptr)
         return _DLSSG_VULKAN_Shutdown();
     return NVSDK_NGX_Result_Fail;
 }
 
 NVSDK_NGX_Result Nvngx_DllProxy::VULKAN_Shutdown1(VkDevice InDevice)
 {
-    if (isVulkanAvailable())
+    if (_DLSSG_VULKAN_Shutdown1 != nullptr)
         return _DLSSG_VULKAN_Shutdown1(InDevice);
+    if (_DLSSG_VULKAN_Shutdown != nullptr)
+        return _DLSSG_VULKAN_Shutdown();
     return NVSDK_NGX_Result_Fail;
 }
 
@@ -276,15 +337,17 @@ NVSDK_NGX_Result Nvngx_DllProxy::VULKAN_GetScratchBufferSize(NVSDK_NGX_Feature I
                                                              const NVSDK_NGX_Parameter* InParameters,
                                                              size_t* OutSizeInBytes)
 {
-    if (isVulkanAvailable())
+    if (_DLSSG_VULKAN_GetScratchBufferSize != nullptr)
         return _DLSSG_VULKAN_GetScratchBufferSize(InFeatureId, InParameters, OutSizeInBytes);
+    if (OutSizeInBytes != nullptr)
+        *OutSizeInBytes = 0;
     return NVSDK_NGX_Result_Fail;
 }
 
 NVSDK_NGX_Result Nvngx_DllProxy::VULKAN_CreateFeature(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Feature InFeatureID,
                                                       NVSDK_NGX_Parameter* InParameters, NVSDK_NGX_Handle** OutHandle)
 {
-    if (isVulkanAvailable())
+    if (_DLSSG_VULKAN_CreateFeature != nullptr)
     {
         return _DLSSG_VULKAN_CreateFeature(InCmdBuffer, InFeatureID, InParameters, OutHandle);
     }
@@ -295,16 +358,20 @@ NVSDK_NGX_Result Nvngx_DllProxy::VULKAN_CreateFeature1(VkDevice InDevice, VkComm
                                                        NVSDK_NGX_Feature InFeatureID, NVSDK_NGX_Parameter* InParameters,
                                                        NVSDK_NGX_Handle** OutHandle)
 {
-    if (isVulkanAvailable())
+    if (_DLSSG_VULKAN_CreateFeature1 != nullptr)
     {
         return _DLSSG_VULKAN_CreateFeature1(InDevice, InCmdList, InFeatureID, InParameters, OutHandle);
+    }
+    if (_DLSSG_VULKAN_CreateFeature != nullptr)
+    {
+        return _DLSSG_VULKAN_CreateFeature(InCmdList, InFeatureID, InParameters, OutHandle);
     }
     return NVSDK_NGX_Result_Fail;
 }
 
 NVSDK_NGX_Result Nvngx_DllProxy::VULKAN_ReleaseFeature(NVSDK_NGX_Handle* InHandle)
 {
-    if (isVulkanAvailable())
+    if (_DLSSG_VULKAN_ReleaseFeature != nullptr)
     {
         return _DLSSG_VULKAN_ReleaseFeature(InHandle);
     }
@@ -316,9 +383,9 @@ Nvngx_DllProxy::VULKAN_GetFeatureRequirements(const VkInstance Instance, const V
                                               const NVSDK_NGX_FeatureDiscoveryInfo* FeatureDiscoveryInfo,
                                               NVSDK_NGX_FeatureRequirement* OutSupported)
 {
-    if (isVulkanAvailable())
+    if (_DLSSG_VULKAN_GetFeatureRequirements != nullptr)
         return _DLSSG_VULKAN_GetFeatureRequirements(Instance, PhysicalDevice, FeatureDiscoveryInfo, OutSupported);
-    return NVSDK_NGX_Result_Fail;
+    return NVSDK_NGX_Result_FAIL_FeatureNotSupported;
 }
 
 NVSDK_NGX_Result Nvngx_DllProxy::VULKAN_EvaluateFeature(VkCommandBuffer InCmdList,
@@ -326,7 +393,7 @@ NVSDK_NGX_Result Nvngx_DllProxy::VULKAN_EvaluateFeature(VkCommandBuffer InCmdLis
                                                         NVSDK_NGX_Parameter* InParameters,
                                                         PFN_NVSDK_NGX_ProgressCallback InCallback)
 {
-    if (isVulkanAvailable())
+    if (_DLSSG_VULKAN_EvaluateFeature != nullptr)
     {
         return _DLSSG_VULKAN_EvaluateFeature(InCmdList, InFeatureHandle, InParameters, InCallback);
     }
@@ -336,7 +403,7 @@ NVSDK_NGX_Result Nvngx_DllProxy::VULKAN_EvaluateFeature(VkCommandBuffer InCmdLis
 
 NVSDK_NGX_Result Nvngx_DllProxy::VULKAN_PopulateParameters_Impl(NVSDK_NGX_Parameter* InParameters)
 {
-    if (isVulkanAvailable())
+    if (_DLSSG_VULKAN_PopulateParameters_Impl != nullptr)
         return _DLSSG_VULKAN_PopulateParameters_Impl(InParameters);
     return NVSDK_NGX_Result_Fail;
 }

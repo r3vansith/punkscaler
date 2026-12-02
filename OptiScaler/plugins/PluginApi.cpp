@@ -110,7 +110,9 @@ bool CallInit(PFN_OptiPluginInit init, const OptiPluginApi* api, OptiPlugin* plu
 
 void ShowItemTooltip(const char* text)
 {
-    if (text == nullptr || !ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+    constexpr ImGuiHoveredFlags kTipFlags = ImGuiHoveredFlags_DelayNormal | ImGuiHoveredFlags_Stationary |
+                                            ImGuiHoveredFlags_NoSharedDelay | ImGuiHoveredFlags_AllowWhenDisabled;
+    if (text == nullptr || !ImGui::IsItemHovered(kTipFlags))
         return;
 
     ImGui::BeginTooltip();

@@ -19,10 +19,12 @@
 #include <proxies/D3D12_Proxy.h>
 #include <proxies/XeFG_Proxy.h>
 #include <proxies/XeSS_Proxy.h>
+#include <framegen/nvngx/Nvngx_Custom.h>
 #include <proxies/IGDExt_Proxy.h>
 #include <proxies/Streamline_Proxy.h>
 #include <proxies/KernelBase_Proxy.h>
 #include <hooks/Reflex_Hooks.h>
+#include <upscalers/opennr_rr/OpenNrRrFeature_Dx12.h>
 
 #include <detours/detours.h>
 #include <mutex>
@@ -138,6 +140,8 @@ using PFN_ExecuteIndirect = void(WINAPI*)(ID3D12GraphicsCommandList*, ID3D12Comm
 using PFN_BeginQuery = void(WINAPI*)(ID3D12GraphicsCommandList*, ID3D12QueryHeap*, D3D12_QUERY_TYPE, UINT);
 using PFN_EndQuery = void(WINAPI*)(ID3D12GraphicsCommandList*, ID3D12QueryHeap*, D3D12_QUERY_TYPE, UINT);
 using PFN_ListRelease = ULONG(WINAPI*)(ID3D12GraphicsCommandList*);
+using PFN_AllocatorReset = HRESULT(WINAPI*)(ID3D12CommandAllocator*);
+using PFN_AllocatorRelease = ULONG(WINAPI*)(ID3D12CommandAllocator*);
 using PFN_CreateCommandList = HRESULT(WINAPI*)(ID3D12Device*, UINT, D3D12_COMMAND_LIST_TYPE, ID3D12CommandAllocator*,
                                                ID3D12PipelineState*, REFIID, void**);
 
@@ -302,6 +306,14 @@ static PFN_ExecuteIndirect o_ExecuteIndirect = nullptr;
 static PFN_BeginQuery o_BeginQuery = nullptr;
 static PFN_EndQuery o_EndQuery = nullptr;
 static PFN_ListRelease o_ListRelease = nullptr;
+static PFN_AllocatorReset o_AllocatorReset = nullptr;
+static PFN_AllocatorRelease o_AllocatorRelease = nullptr;
+static std::mutex s_openRrLifecycleMutex;
+static std::atomic<bool> s_allocatorResetHooked { false };
+static std::atomic<bool> s_listReleaseHooked { false };
+static std::atomic<bool> s_allocatorReleaseHooked { false };
+static std::atomic<bool> s_sharedReleaseHook { false };
+static void* s_listReleaseTarget = nullptr;
 static bool s_amdGraphicsTrackerHooks = false;
 static PFN_CreateCommandList o_CreateCommandList = nullptr;
 using PFN_CreateCommandList1 = HRESULT(WINAPI*)(ID3D12Device*, UINT, D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_FLAGS,
@@ -630,6 +642,8 @@ static void RecordRootView(RootEntryType type, ID3D12GraphicsCommandList* comman
 
 // ---------------------------------------------------------------------------- Early hooks (Opti's own cmdlist vtable)
 
+static void EnsureOpenRrAllocatorHooked(ID3D12CommandAllocator* allocator);
+
 VALIDATE_HOOK(hkReset, PFN_Reset)
 static HRESULT hkReset(ID3D12GraphicsCommandList* commandList, ID3D12CommandAllocator* pAllocator,
                        ID3D12PipelineState* pInitialState)
@@ -637,7 +651,12 @@ static HRESULT hkReset(ID3D12GraphicsCommandList* commandList, ID3D12CommandAllo
     auto result = s_Reset.o_earlyHook(commandList, pAllocator, pInitialState);
 
     if (SUCCEEDED(result))
+    {
         RecordReset(commandList, pInitialState);
+        if (pAllocator != nullptr && !s_allocatorResetHooked.load(std::memory_order_acquire))
+            EnsureOpenRrAllocatorHooked(pAllocator);
+        OpenNrRr::NotifyD3d12ListReset(commandList, pAllocator);
+    }
 
     if (AmdGfxTrackerOn() && commandList != nullptr)
         AmdPreSr::GraphicsSnap::GraphicsTracker().OnReset(AmdListId(commandList), SUCCEEDED(result), reinterpret_cast<uint64_t>(pInitialState));
@@ -1019,9 +1038,18 @@ static HRESULT WINAPI hkCreateCommandList(ID3D12Device* device, UINT nodeMask, D
                                           void** list)
 {
     const HRESULT hr = o_CreateCommandList(device, nodeMask, type, allocator, initial, riid, list);
-    if (AmdGfxTrackerOn() && SUCCEEDED(hr) && list && *list)
-        AmdPreSr::GraphicsSnap::GraphicsTracker().OnCreate(reinterpret_cast<uint64_t>(*list),
-                                                           reinterpret_cast<uint64_t>(initial));
+    if (SUCCEEDED(hr) && list && *list)
+    {
+        if (allocator != nullptr)
+        {
+            if (!s_allocatorResetHooked.load(std::memory_order_acquire))
+                EnsureOpenRrAllocatorHooked(allocator);
+            OpenNrRr::NotifyD3d12ListReset(*list, allocator);
+        }
+        if (AmdGfxTrackerOn())
+            AmdPreSr::GraphicsSnap::GraphicsTracker().OnCreate(reinterpret_cast<uint64_t>(*list),
+                                                               reinterpret_cast<uint64_t>(initial));
+    }
     return hr;
 }
 
@@ -1249,8 +1277,122 @@ static ULONG WINAPI hkListRelease(ID3D12GraphicsCommandList* commandList)
 {
     const ULONG refs = o_ListRelease(commandList);
     if (refs == 0 && commandList != nullptr)
-        AmdPreSr::GraphicsSnap::GraphicsTracker().OnRelease(AmdListId(commandList));
+    {
+        OpenNrRr::NotifyD3d12ListReleased(commandList);
+        if (s_sharedReleaseHook.load(std::memory_order_relaxed))
+            OpenNrRr::NotifyD3d12AllocatorReleased(commandList);
+        if (AmdGfxTrackerOn())
+            AmdPreSr::GraphicsSnap::GraphicsTracker().OnRelease(AmdListId(commandList));
+    }
     return refs;
+}
+
+static HRESULT WINAPI hkAllocatorReset(ID3D12CommandAllocator* allocator)
+{
+    const HRESULT hr = o_AllocatorReset(allocator);
+    if (SUCCEEDED(hr) && allocator != nullptr)
+        OpenNrRr::NotifyD3d12AllocatorReset(allocator);
+    return hr;
+}
+
+static ULONG WINAPI hkAllocatorRelease(ID3D12CommandAllocator* allocator)
+{
+    const ULONG refs = o_AllocatorRelease(allocator);
+    if (refs == 0 && allocator != nullptr)
+        OpenNrRr::NotifyD3d12AllocatorReleased(allocator);
+    return refs;
+}
+
+static void EnsureOpenRrAllocatorHooked(ID3D12CommandAllocator* allocator)
+{
+    if (allocator == nullptr)
+        return;
+
+    std::lock_guard<std::mutex> lock(s_openRrLifecycleMutex);
+    PVOID* pAllocVTable = *(PVOID**) allocator;
+    if (pAllocVTable == nullptr)
+        return;
+
+    if (!s_allocatorResetHooked.load(std::memory_order_relaxed) && pAllocVTable[8] != nullptr)
+    {
+        PFN_AllocatorReset target = (PFN_AllocatorReset) pAllocVTable[8];
+        o_AllocatorReset = target;
+        DetourTransactionBegin();
+        DetourUpdateThread(GetCurrentThread());
+        LONG att = DetourAttach(&(PVOID&) o_AllocatorReset, hkAllocatorReset);
+        LONG com = (att == NO_ERROR) ? DetourTransactionCommit() : (DetourTransactionAbort(), att);
+        if (com == NO_ERROR)
+        {
+            s_allocatorResetHooked.store(true, std::memory_order_release);
+            LOG_INFO("OpenRR D3D12 lifecycle: hooked ID3D12CommandAllocator::Reset");
+        }
+        else
+        {
+            o_AllocatorReset = nullptr;
+            LOG_WARN("OpenRR D3D12 lifecycle: ID3D12CommandAllocator::Reset hook failed ({})", com);
+        }
+    }
+
+    if (!s_allocatorReleaseHooked.load(std::memory_order_relaxed) && pAllocVTable[2] != nullptr)
+    {
+        if (s_listReleaseHooked.load(std::memory_order_relaxed) && s_listReleaseTarget == pAllocVTable[2])
+        {
+            // D3D12Core shares Release between CommandList and CommandAllocator — handle both in hkListRelease.
+            s_sharedReleaseHook.store(true, std::memory_order_release);
+            s_allocatorReleaseHooked.store(true, std::memory_order_release);
+            LOG_INFO("OpenRR D3D12 lifecycle: CommandAllocator::Release shares CommandList::Release thunk");
+        }
+        else
+        {
+            o_AllocatorRelease = (PFN_AllocatorRelease) pAllocVTable[2];
+            DetourTransactionBegin();
+            DetourUpdateThread(GetCurrentThread());
+            LONG att = DetourAttach(&(PVOID&) o_AllocatorRelease, hkAllocatorRelease);
+            LONG com = (att == NO_ERROR) ? DetourTransactionCommit() : (DetourTransactionAbort(), att);
+            if (com == NO_ERROR)
+            {
+                s_allocatorReleaseHooked.store(true, std::memory_order_release);
+                LOG_INFO("OpenRR D3D12 lifecycle: hooked ID3D12CommandAllocator::Release");
+            }
+            else
+            {
+                o_AllocatorRelease = nullptr;
+                LOG_WARN("OpenRR D3D12 lifecycle: ID3D12CommandAllocator::Release hook skipped ({})", com);
+            }
+        }
+    }
+}
+
+static void EnsureOpenRrListReleaseHooked(ID3D12GraphicsCommandList* commandList)
+{
+    if (commandList == nullptr)
+        return;
+
+    std::lock_guard<std::mutex> lock(s_openRrLifecycleMutex);
+    if (s_listReleaseHooked.load(std::memory_order_relaxed))
+        return;
+
+    PVOID* pVTable = *(PVOID**) commandList;
+    if (pVTable == nullptr || pVTable[2] == nullptr)
+        return;
+
+    void* rawTarget = pVTable[2];
+    o_ListRelease = (PFN_ListRelease) rawTarget;
+    DetourTransactionBegin();
+    DetourUpdateThread(GetCurrentThread());
+    LONG att = DetourAttach(&(PVOID&) o_ListRelease, hkListRelease);
+    LONG com = (att == NO_ERROR) ? DetourTransactionCommit() : (DetourTransactionAbort(), att);
+    if (com == NO_ERROR)
+    {
+        s_listReleaseTarget = rawTarget;
+        s_listReleaseHooked.store(true, std::memory_order_release);
+        LOG_INFO("OpenRR D3D12 lifecycle: hooked ID3D12GraphicsCommandList::Release");
+    }
+    else
+    {
+        o_ListRelease = nullptr;
+        LOG_WARN("OpenRR D3D12 lifecycle: ID3D12GraphicsCommandList::Release hook skipped ({})", com);
+    }
 }
 
 // ---------------------------------------------------------------------------- Late hooks (from upscaler eval)
@@ -1267,7 +1409,12 @@ static HRESULT hkResetLate(ID3D12GraphicsCommandList* commandList, ID3D12Command
     }
 
     if (SUCCEEDED(result))
+    {
         RecordReset(commandList, pInitialState);
+        if (pAllocator != nullptr && !s_allocatorResetHooked.load(std::memory_order_acquire))
+            EnsureOpenRrAllocatorHooked(pAllocator);
+        OpenNrRr::NotifyD3d12ListReset(commandList, pAllocator);
+    }
 
     return result;
 }
@@ -1528,8 +1675,8 @@ void D3D12Hooks::HookToCommandListLate(ID3D12GraphicsCommandList* commandList)
     DetourTransactionBegin();
     DetourUpdateThread(GetCurrentThread());
 
-    // Common
-    AttachIf(c.restoreCompute || c.restoreGraphics, s_Reset.o_lateHook, hkResetLate);
+    // Common: Reset is always hooked so OpenRR 0.1.7plus receives list->allocator lifecycle notifications
+    AttachIf(true, s_Reset.o_lateHook, hkResetLate);
     AttachIf(c.extended || tracker, s_SetPipelineState.o_lateHook, hkSetPipelineStateLate);
     AttachIf(c.hookDescriptorHeaps, s_SetDescriptorHeaps.o_lateHook, hkSetDescriptorHeapsLate);
 
@@ -1607,7 +1754,6 @@ static void HookToCommandList(ID3D12Device* InDevice)
         o_BeginQuery = (PFN_BeginQuery) pVTable[52];
         o_EndQuery = (PFN_EndQuery) pVTable[53];
         o_ExecuteIndirect = (PFN_ExecuteIndirect) pVTable[59];
-        o_ListRelease = (PFN_ListRelease) pVTable[2];
 
         Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList4> commandList4;
         if (SUCCEEDED(commandList->QueryInterface(IID_PPV_ARGS(&commandList4))))
@@ -1620,8 +1766,8 @@ static void HookToCommandList(ID3D12Device* InDevice)
         DetourTransactionBegin();
         DetourUpdateThread(GetCurrentThread());
 
-        // Common
-        AttachIf(c.restoreCompute || c.restoreGraphics || tracker, s_Reset.o_earlyHook, hkReset);
+        // Common: Reset always hooked for OpenRR 0.1.7plus list->allocator lifecycle tracking
+        AttachIf(true, s_Reset.o_earlyHook, hkReset);
         AttachIf(c.extended || tracker, s_SetPipelineState.o_earlyHook, hkSetPipelineState);
         AttachIf(c.hookDescriptorHeaps || tracker, s_SetDescriptorHeaps.o_earlyHook, hkSetDescriptorHeaps);
 
@@ -1663,7 +1809,6 @@ static void HookToCommandList(ID3D12Device* InDevice)
             AttachIf(true, o_ExecuteIndirect, hkExecuteIndirect);
             AttachIf(true, o_BeginQuery, hkBeginQuery);
             AttachIf(true, o_EndQuery, hkEndQuery);
-            AttachIf(true, o_ListRelease, hkListRelease);
         }
 
         if (DetourTransactionCommit() == NO_ERROR)
@@ -1694,6 +1839,11 @@ static void HookToCommandList(ID3D12Device* InDevice)
             s_SetPredication.o_earlyHook = nullptr;
             LOG_WARN("Hooking command list functions failed");
         }
+
+        // Install OpenRR 0.1.7plus CommandList::Release & CommandAllocator::Reset/Release in isolated transactions
+        // so a shared COM Release thunk or Agility SDK quirk can never roll back Reset / RootSignature hooks.
+        EnsureOpenRrListReleaseHooked(commandList);
+        EnsureOpenRrAllocatorHooked(commandAllocator);
 
         commandList->Close();
         commandList->Release();
@@ -2664,16 +2814,41 @@ static HRESULT hkSetResidencyPriority(ID3D12Device1* This, UINT NumObjects, ID3D
     auto result = o_SetResidencyPriority(This, NumObjects, ppObjects, pPriorities);
 
     // HACK: AMD Windows 25.20 drivers fail in xess/xefg with E_INVALIDARG
-    // This hack allows them to work without the priority being actually set
+    // This hack allows them to work without the priority being actually set.
+    // Must also match custom NVNGX FG plugins' bundled libxess_fg.dll (e.g. DLSSG-XeFG / XeMFG XMX v1.3.4.95),
+    // which is loaded into Nvngx_Custom::BundledXeFGModule() rather than XeFGProxy::Module().
     if (FAILED(result))
     {
         auto callerModule = Util::GetCallerModule(_ReturnAddress());
         auto xefgModule = XeFGProxy::Module();
+        auto bundledXeFGModule = Nvngx_Custom::BundledXeFGModule();
         auto xessModule = XeSSProxy::Module();
 
-        if (callerModule == xefgModule || callerModule == xessModule)
+        bool isXessOrXefg =
+            (callerModule != nullptr) &&
+            (callerModule == xefgModule || callerModule == bundledXeFGModule || callerModule == xessModule);
+
+        std::string callerName;
+        if (!isXessOrXefg && callerModule != nullptr)
         {
-            LOG_WARN("SetResidencyPriority failed, faking success for xess/xefg");
+            callerName = Util::WhoIsTheCaller(_ReturnAddress());
+            std::string lower = callerName;
+            std::transform(lower.begin(), lower.end(), lower.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            isXessOrXefg = (lower == "libxess_fg.dll" || lower == "libxess.dll" || lower == "libxess_dx11.dll" ||
+                            lower == "dlssg_to_xefg_intel_is_better.dll");
+        }
+
+        if (isXessOrXefg)
+        {
+            static std::atomic<uint32_t> loggedCount { 0 };
+            if (loggedCount.fetch_add(1, std::memory_order_relaxed) < 5)
+            {
+                if (callerName.empty())
+                    callerName = Util::WhoIsTheCaller(_ReturnAddress());
+                LOG_WARN("SetResidencyPriority failed (hr=0x{:X}), faking success for xess/xefg (caller={})",
+                         static_cast<UINT>(result), callerName);
+            }
             result = S_OK;
         }
     }
@@ -2945,61 +3120,87 @@ static HRESULT hkD3D12GetInterface(REFCLSID rclsid, REFIID riid, void** ppvDebug
     return result;
 }
 
+static std::mutex s_d3d12DeviceHookMutex;
+
 static void HookToDevice(ID3D12Device* InDevice)
 {
-    if (o_CreateSampler != nullptr || InDevice == nullptr)
+    if (InDevice == nullptr)
         return;
 
-    LOG_DEBUG("Dx12");
-
-    // Get the vtable pointer
-    PVOID* pVTable = *(PVOID**) InDevice;
-
-    ID3D12Device* realDevice = nullptr;
-    if (Util::CheckForRealObject(__FUNCTION__, InDevice, (IUnknown**) &realDevice))
-        pVTable = *(PVOID**) realDevice;
-
-    // hudless
-    o_D3D12DeviceRelease = (PFN_Release) pVTable[2];
-    o_CreateSampler = (PFN_CreateSampler) pVTable[22];
-    o_CheckFeatureSupport = (PFN_CheckFeatureSupport) pVTable[13];
-    o_CreateRootSignature = (PFN_CreateRootSignature) pVTable[16];
-    o_GetResourceAllocationInfo = (PFN_GetResourceAllocationInfo) pVTable[25];
-    o_CreateCommittedResource = (PFN_CreateCommittedResource) pVTable[27];
-    o_CreatePlacedResource = (PFN_CreatePlacedResource) pVTable[29];
-    o_CreateCommandList = (PFN_CreateCommandList) pVTable[12];
-    o_CreateCommandSignature = (PFN_CreateCommandSignature) pVTable[41];
-
-    ID3D12Device1* device12_1 = nullptr;
-    if (realDevice)
-        realDevice->QueryInterface(IID_PPV_ARGS(&device12_1));
-    else
-        InDevice->QueryInterface(IID_PPV_ARGS(&device12_1));
-
-    if (device12_1 /*&& isAMD*/)
     {
-        PVOID* pVTable = *(PVOID**) device12_1;
-        o_SetResidencyPriority = (PFN_SetResidencyPriority) pVTable[46];
-        device12_1->Release();
-    }
+        std::lock_guard<std::mutex> lock(s_d3d12DeviceHookMutex);
+        if (o_CreateSampler != nullptr)
+            return;
 
-    ID3D12Device4* device12_4 = nullptr;
-    if (realDevice)
-        realDevice->QueryInterface(IID_PPV_ARGS(&device12_4));
-    else
-        InDevice->QueryInterface(IID_PPV_ARGS(&device12_4));
-    if (device12_4)
-    {
-        PVOID* pVTable4 = *(PVOID**) device12_4;
-        o_CreateCommandList1 = (PFN_CreateCommandList1) pVTable4[51];
-        device12_4->Release();
-    }
+        LOG_DEBUG("Dx12");
 
-    // Apply the detour
-    if (o_CreateSampler != nullptr)
-    {
-        DetourTransactionBegin();
-        DetourUpdateThread(GetCurrentThread());
+        // Get the vtable pointer
+        PVOID* pVTable = *(PVOID**) InDevice;
+
+        ID3D12Device* realDevice = nullptr;
+        if (Util::CheckForRealObject(__FUNCTION__, InDevice, (IUnknown**) &realDevice))
+            pVTable = *(PVOID**) realDevice;
+
+        // hudless
+        o_D3D12DeviceRelease = (PFN_Release) pVTable[2];
+        o_CreateSampler = (PFN_CreateSampler) pVTable[22];
+        o_CheckFeatureSupport = (PFN_CheckFeatureSupport) pVTable[13];
+        o_CreateRootSignature = (PFN_CreateRootSignature) pVTable[16];
+        o_GetResourceAllocationInfo = (PFN_GetResourceAllocationInfo) pVTable[25];
+        o_CreateCommittedResource = (PFN_CreateCommittedResource) pVTable[27];
+        o_CreatePlacedResource = (PFN_CreatePlacedResource) pVTable[29];
+        o_CreateCommandList = (PFN_CreateCommandList) pVTable[12];
+        o_CreateCommandSignature = (PFN_CreateCommandSignature) pVTable[41];
+
+        ID3D12Device1* device12_1 = nullptr;
+        if (realDevice)
+            realDevice->QueryInterface(IID_PPV_ARGS(&device12_1));
+        else
+            InDevice->QueryInterface(IID_PPV_ARGS(&device12_1));
+
+        if (device12_1 /*&& isAMD*/)
+        {
+            PVOID* pVTable = *(PVOID**) device12_1;
+            o_SetResidencyPriority = (PFN_SetResidencyPriority) pVTable[46];
+            device12_1->Release();
+        }
+
+        ID3D12Device4* device12_4 = nullptr;
+        if (realDevice)
+            realDevice->QueryInterface(IID_PPV_ARGS(&device12_4));
+        else
+            InDevice->QueryInterface(IID_PPV_ARGS(&device12_4));
+        if (device12_4)
+        {
+            PVOID* pVTable4 = *(PVOID**) device12_4;
+            o_CreateCommandList1 = (PFN_CreateCommandList1) pVTable4[51];
+            device12_4->Release();
+        }
+
+        // Apply the detour
+        if (o_CreateSampler != nullptr)
+        {
+            LONG beginRes = ERROR_INVALID_OPERATION;
+            for (int attempt = 0; attempt < 40; ++attempt)
+            {
+                beginRes = DetourTransactionBegin();
+                if (beginRes == NO_ERROR)
+                    break;
+                Sleep(1);
+            }
+            if (beginRes != NO_ERROR)
+            {
+                LOG_ERROR("Failed to begin ID3D12Device detour transaction: {:X}", beginRes);
+                o_CreateSampler = nullptr;
+                o_CheckFeatureSupport = nullptr;
+                o_CreateRootSignature = nullptr;
+                o_CreateCommittedResource = nullptr;
+                o_CreatePlacedResource = nullptr;
+                o_D3D12DeviceRelease = nullptr;
+                o_GetResourceAllocationInfo = nullptr;
+                return;
+            }
+            DetourUpdateThread(GetCurrentThread());
 
         if (o_CreateSampler != nullptr)
             DetourAttach(&(PVOID&) o_CreateSampler, hkCreateSampler);
@@ -3050,14 +3251,20 @@ static void HookToDevice(ID3D12Device* InDevice)
         // lmxxf: ArmCreate after commit (ExpandEnabled). ProxyWrap stays OFF until swapchain
         // (wrapping every DIRECT list during Streamline/device boot crashes yysls).
         // Graphics Create* hooks are mutually exclusive with ArmCreate Create* Detours.
-        if (!DlssNr::Backend::SubmissionHooksWanted() && Config::Instance()->AmdGraphicsWait.value_or_default())
+        // Always hook CreateCommandList when SubmissionHooks aren't active so OpenRR 0.1.7plus
+        // tracks freshly created lists before their first Reset().
+        if (!DlssNr::Backend::SubmissionHooksWanted())
         {
             if (o_CreateCommandList != nullptr)
                 DetourAttach(&(PVOID&) o_CreateCommandList, hkCreateCommandList);
-            if (o_CreateCommandList1 != nullptr)
-                DetourAttach(&(PVOID&) o_CreateCommandList1, hkCreateCommandList1);
-            if (o_CreateCommandSignature != nullptr)
-                DetourAttach(&(PVOID&) o_CreateCommandSignature, hkCreateCommandSignature);
+
+            if (Config::Instance()->AmdGraphicsWait.value_or_default())
+            {
+                if (o_CreateCommandList1 != nullptr)
+                    DetourAttach(&(PVOID&) o_CreateCommandList1, hkCreateCommandList1);
+                if (o_CreateCommandSignature != nullptr)
+                    DetourAttach(&(PVOID&) o_CreateCommandSignature, hkCreateCommandSignature);
+            }
         }
 
         auto detourResult = DetourTransactionCommit();
@@ -3103,6 +3310,7 @@ static void HookToDevice(ID3D12Device* InDevice)
                 }
             }
         }
+    }
     }
 
     HookToCommandList(InDevice);

@@ -5,7 +5,9 @@ void Nvngx_Nukems::LoadLibraries()
 {
     HMODULE memModule = nullptr;
     auto& optiPath = Config::Instance()->MainDllPath.value();
-    Util::LoadProxyLibrary(L"dlssg_to_fsr3_amd_is_better.dll", L"", optiPath, &memModule, &dll);
+    Util::LoadProxyLibrary(L"amdnr_dlssg_fsr3.dll", L"", optiPath, &memModule, &dll);
+    if (dll == nullptr && memModule == nullptr)
+        Util::LoadProxyLibrary(L"dlssg_to_fsr3_amd_is_better.dll", L"", optiPath, &memModule, &dll);
 
     if (dll == nullptr && memModule != nullptr)
         dll = memModule;

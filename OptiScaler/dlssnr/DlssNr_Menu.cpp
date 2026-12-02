@@ -18,6 +18,7 @@
 #include <Util.h>
 #include <hooks/D3D12_Hooks.h>
 #include <menu/menu_common.h>
+#include <misc/IdentifyGpu.h>
 
 #include <imgui/imgui.h>
 
@@ -28,7 +29,422 @@
 #include <cstdio>
 #include <cstring>
 
+#include <menu/punkscaler/punk_widgets.h>
+#include <menu/punkscaler/punk_ui_status.h>
 #include <menu/i18n/MenuLocaleImGui.h>
+
+// Phase 2 + Phase 3 shim layer: when rendered embedded inside PUNKScaler's Neural tab, route raw ImGui widgets
+// through PunkWidgets::Nr* so all controls share the unified theme, layout, and row tooltips, and move controls
+// empirically verified unavailable in the active runtime into a single collapsible drawer at the bottom.
+// Standalone mode (embeddedInPunkMenu == false) stays 100% untouched.
+namespace DlssNrPunkShim
+{
+using namespace MenuLocaleImGui;
+
+inline bool g_embedded = false;
+inline bool g_lastWasFullWidthRow = false;
+inline bool g_lastWidgetHidden = false;
+inline uint8_t g_runtimeMask = PunkUiStatus::kNone;
+inline std::vector<PunkWidgets::NrUnavailableEntry> g_unavailableItems;
+
+inline void RecordUnavailable(const char* rawLabel, const char* displayEs, const char* reasonEs)
+{
+    std::string disp = (displayEs != nullptr && displayEs[0] != '\0') ? std::string(displayEs)
+                                                                       : std::string(MenuLocale::Label(rawLabel));
+    const size_t hashPos = disp.find("##");
+    if (hashPos != std::string::npos)
+        disp.resize(hashPos);
+    if (disp.empty() && rawLabel != nullptr)
+        disp = rawLabel;
+    for (const auto& existing : g_unavailableItems)
+    {
+        if (existing.label == disp)
+            return;
+    }
+    g_unavailableItems.push_back({ std::move(disp), reasonEs != nullptr ? std::string(reasonEs) : std::string() });
+}
+
+class PunkScopedCollapsingHeader
+{
+  public:
+    explicit PunkScopedCollapsingHeader(const char* label, ImGuiTreeNodeFlags flags = 0)
+    {
+        if (g_embedded)
+        {
+            const char* reason = nullptr;
+            const char* disp = nullptr;
+            if (PunkUiStatus::IsUnavailableSection(g_runtimeMask, label, &reason, &disp))
+            {
+                RecordUnavailable(label, disp, reason);
+                g_lastWidgetHidden = true;
+                g_lastWasFullWidthRow = false;
+                return;
+            }
+            g_lastWidgetHidden = false;
+            PunkWidgets::ClearLastRowTooltipTarget();
+        }
+        _inner.emplace(label, flags);
+    }
+
+    bool IsHeaderOpen() const { return _inner.has_value() && _inner->IsHeaderOpen(); }
+
+  private:
+    std::optional<::ScopedCollapsingHeader> _inner;
+};
+
+inline bool Checkbox(const char* label, bool* v)
+{
+    if (!g_embedded)
+        return MenuLocaleImGui::Checkbox(label, v);
+    const char* reason = nullptr;
+    const char* disp = nullptr;
+    if (PunkUiStatus::IsUnavailableControl(g_runtimeMask, label, &reason, &disp))
+    {
+        RecordUnavailable(label, disp, reason);
+        g_lastWidgetHidden = true;
+        g_lastWasFullWidthRow = false;
+        return false;
+    }
+    g_lastWidgetHidden = false;
+    bool fullW = true;
+    const bool changed = PunkWidgets::NrCheckbox(MenuLocale::Label(label), v, &fullW);
+    g_lastWasFullWidthRow = fullW;
+    return changed;
+}
+
+inline bool SliderFloat(const char* label, float* v, float v_min, float v_max, const char* format = "%.3f",
+                        ImGuiSliderFlags flags = 0)
+{
+    if (!g_embedded)
+        return MenuLocaleImGui::SliderFloat(label, v, v_min, v_max, format, flags);
+    const char* reason = nullptr;
+    const char* disp = nullptr;
+    if (PunkUiStatus::IsUnavailableControl(g_runtimeMask, label, &reason, &disp))
+    {
+        RecordUnavailable(label, disp, reason);
+        g_lastWidgetHidden = true;
+        g_lastWasFullWidthRow = false;
+        return false;
+    }
+    g_lastWidgetHidden = false;
+    g_lastWasFullWidthRow = true;
+    return PunkWidgets::NrSliderFloat(MenuLocale::Label(label), v, v_min, v_max, MenuLocale::Text(format), flags);
+}
+
+inline bool SliderInt(const char* label, int* v, int v_min, int v_max, const char* format = "%d",
+                      ImGuiSliderFlags flags = 0)
+{
+    if (!g_embedded)
+        return MenuLocaleImGui::SliderInt(label, v, v_min, v_max, format, flags);
+    const char* reason = nullptr;
+    const char* disp = nullptr;
+    if (PunkUiStatus::IsUnavailableControl(g_runtimeMask, label, &reason, &disp))
+    {
+        RecordUnavailable(label, disp, reason);
+        g_lastWidgetHidden = true;
+        g_lastWasFullWidthRow = false;
+        return false;
+    }
+    g_lastWidgetHidden = false;
+    g_lastWasFullWidthRow = true;
+    return PunkWidgets::NrSliderInt(MenuLocale::Label(label), v, v_min, v_max, MenuLocale::Text(format), flags);
+}
+
+inline bool Combo(const char* label, int* current_item, const char* const items[], int items_count,
+                  int popup_max_height_in_items = -1)
+{
+    if (!g_embedded)
+        return MenuLocaleImGui::Combo(label, current_item, items, items_count, popup_max_height_in_items);
+    const char* reason = nullptr;
+    const char* disp = nullptr;
+    if (PunkUiStatus::IsUnavailableControl(g_runtimeMask, label, &reason, &disp))
+    {
+        RecordUnavailable(label, disp, reason);
+        g_lastWidgetHidden = true;
+        g_lastWasFullWidthRow = false;
+        return false;
+    }
+    g_lastWidgetHidden = false;
+    std::vector<const char*> translated;
+    translated.reserve(static_cast<size_t>((std::max)(0, items_count)));
+    for (int i = 0; i < items_count; ++i)
+        translated.push_back(MenuLocale::Text(items[i]));
+    g_lastWasFullWidthRow = true;
+    return PunkWidgets::NrCombo(MenuLocale::Label(label), current_item, translated.data(), items_count);
+}
+
+inline bool Combo(const char* label, int* current_item, const char* items_separated_by_zeros,
+                  int popup_max_height_in_items = -1)
+{
+    if (!g_embedded)
+        return MenuLocaleImGui::Combo(label, current_item, items_separated_by_zeros, popup_max_height_in_items);
+    std::vector<const char*> items;
+    for (const char* at = items_separated_by_zeros; *at != 0; at += std::strlen(at) + 1)
+        items.push_back(at);
+    return Combo(label, current_item, items.data(), static_cast<int>(items.size()), popup_max_height_in_items);
+}
+
+inline bool Combo(const char* label, int* current_item, const char* (*getter)(void*, int), void* user_data,
+                  int items_count, int popup_max_height_in_items = -1)
+{
+    if (!g_embedded)
+        return MenuLocaleImGui::Combo(label, current_item, getter, user_data, items_count, popup_max_height_in_items);
+    const char* reason = nullptr;
+    const char* disp = nullptr;
+    if (PunkUiStatus::IsUnavailableControl(g_runtimeMask, label, &reason, &disp))
+    {
+        RecordUnavailable(label, disp, reason);
+        g_lastWidgetHidden = true;
+        g_lastWasFullWidthRow = false;
+        return false;
+    }
+    g_lastWidgetHidden = false;
+    std::vector<const char*> items;
+    items.reserve(static_cast<size_t>((std::max)(0, items_count)));
+    for (int i = 0; i < items_count; ++i)
+        items.push_back(MenuLocale::Text(getter(user_data, i)));
+    g_lastWasFullWidthRow = true;
+    return PunkWidgets::NrCombo(MenuLocale::Label(label), current_item, items.data(), items_count);
+}
+
+inline bool BeginCombo(const char* label, const char* preview_value, ImGuiComboFlags flags = 0)
+{
+    if (!g_embedded)
+        return MenuLocaleImGui::BeginCombo(label, preview_value, flags);
+    const char* reason = nullptr;
+    const char* disp = nullptr;
+    if (PunkUiStatus::IsUnavailableControl(g_runtimeMask, label, &reason, &disp))
+    {
+        RecordUnavailable(label, disp, reason);
+        g_lastWidgetHidden = true;
+        g_lastWasFullWidthRow = false;
+        return false;
+    }
+    g_lastWidgetHidden = false;
+    bool fullW = true;
+    const bool open = PunkWidgets::NrBeginCombo(
+        MenuLocale::Label(label), preview_value != nullptr ? MenuLocale::Text(preview_value) : nullptr, flags, &fullW);
+    g_lastWasFullWidthRow = fullW;
+    return open;
+}
+
+inline void EndCombo()
+{
+    if (!g_embedded)
+    {
+        MenuLocaleImGui::EndCombo();
+        return;
+    }
+    PunkWidgets::NrEndCombo();
+}
+
+inline void SeparatorText(const char* label)
+{
+    if (!g_embedded)
+    {
+        MenuLocaleImGui::SeparatorText(label);
+        return;
+    }
+    const char* reason = nullptr;
+    const char* disp = nullptr;
+    if (PunkUiStatus::IsUnavailableSection(g_runtimeMask, label, &reason, &disp))
+    {
+        RecordUnavailable(label, disp, reason);
+        g_lastWidgetHidden = true;
+        g_lastWasFullWidthRow = false;
+        return;
+    }
+    g_lastWidgetHidden = false;
+    g_lastWasFullWidthRow = false;
+    PunkWidgets::NrSectionHeader(MenuLocale::Text(label));
+}
+
+inline void SameLine(float offset_from_start_x = 0.0f, float spacing = -1.0f)
+{
+    if (g_embedded && (g_lastWasFullWidthRow || g_lastWidgetHidden))
+    {
+        g_lastWasFullWidthRow = false;
+        return;
+    }
+    g_lastWasFullWidthRow = false;
+    ::ImGui::SameLine(offset_from_start_x, spacing);
+}
+
+inline bool IsItemActive()
+{
+    if (g_embedded && g_lastWidgetHidden)
+        return false;
+    return ::ImGui::IsItemActive();
+}
+
+inline bool IsItemDeactivatedAfterEdit()
+{
+    if (!g_embedded)
+        return ::ImGui::IsItemDeactivatedAfterEdit();
+    if (g_lastWidgetHidden)
+        return false;
+    return PunkWidgets::NrIsItemDeactivatedAfterEdit();
+}
+
+inline bool Button(const char* label, const ImVec2& size = ImVec2(0, 0))
+{
+    g_lastWidgetHidden = false;
+    g_lastWasFullWidthRow = false;
+    if (g_embedded)
+        PunkWidgets::ClearLastRowTooltipTarget();
+    return MenuLocaleImGui::Button(label, size);
+}
+
+inline bool SmallButton(const char* label)
+{
+    g_lastWidgetHidden = false;
+    g_lastWasFullWidthRow = false;
+    if (g_embedded)
+        PunkWidgets::ClearLastRowTooltipTarget();
+    return MenuLocaleImGui::SmallButton(label);
+}
+
+inline bool TreeNode(const char* label)
+{
+    g_lastWasFullWidthRow = false;
+    if (g_embedded)
+    {
+        const char* reason = nullptr;
+        const char* disp = nullptr;
+        if (PunkUiStatus::IsUnavailableSection(g_runtimeMask, label, &reason, &disp))
+        {
+            RecordUnavailable(label, disp, reason);
+            g_lastWidgetHidden = true;
+            return false;
+        }
+        g_lastWidgetHidden = false;
+        PunkWidgets::ClearLastRowTooltipTarget();
+    }
+    return MenuLocaleImGui::TreeNode(label);
+}
+
+inline bool TreeNode(const char* str_id, const char* fmt, ...)
+{
+    g_lastWidgetHidden = false;
+    g_lastWasFullWidthRow = false;
+    if (g_embedded)
+        PunkWidgets::ClearLastRowTooltipTarget();
+    va_list args;
+    va_start(args, fmt);
+    const bool open = ::ImGui::TreeNodeV(str_id, MenuLocale::Text(fmt), args);
+    va_end(args);
+    return open;
+}
+
+inline bool TreeNodeEx(const char* label, ImGuiTreeNodeFlags flags = 0)
+{
+    g_lastWasFullWidthRow = false;
+    if (g_embedded)
+    {
+        const char* reason = nullptr;
+        const char* disp = nullptr;
+        if (PunkUiStatus::IsUnavailableSection(g_runtimeMask, label, &reason, &disp))
+        {
+            RecordUnavailable(label, disp, reason);
+            g_lastWidgetHidden = true;
+            return false;
+        }
+        g_lastWidgetHidden = false;
+        PunkWidgets::ClearLastRowTooltipTarget();
+    }
+    return MenuLocaleImGui::TreeNodeEx(label, flags);
+}
+
+inline void TextUnformatted(const char* text, const char* text_end = nullptr)
+{
+    g_lastWasFullWidthRow = false;
+    if (g_embedded)
+    {
+        if (text_end == nullptr)
+        {
+            const char* reason = nullptr;
+            const char* disp = nullptr;
+            if (PunkUiStatus::IsUnavailableControl(g_runtimeMask, text, &reason, &disp))
+            {
+                RecordUnavailable(text, disp, reason);
+                g_lastWidgetHidden = true;
+                return;
+            }
+        }
+        g_lastWidgetHidden = false;
+        PunkWidgets::ClearLastRowTooltipTarget();
+    }
+    MenuLocaleImGui::TextUnformatted(text, text_end);
+}
+
+inline void Text(const char* fmt, ...)
+{
+    g_lastWasFullWidthRow = false;
+    if (g_embedded)
+        PunkWidgets::ClearLastRowTooltipTarget();
+    va_list args;
+    va_start(args, fmt);
+    if (fmt[0] == '%' && fmt[1] == 's' && fmt[2] == 0)
+        ::ImGui::Text("%s", MenuLocale::Text(va_arg(args, const char*)));
+    else if (std::strchr(fmt, '%') == nullptr)
+        ::ImGui::Text("%s", MenuLocale::Text(fmt));
+    else
+        ::ImGui::TextV(MenuLocale::Text(fmt), args);
+    va_end(args);
+}
+
+inline void TextDisabled(const char* fmt, ...)
+{
+    g_lastWasFullWidthRow = false;
+    if (g_embedded)
+        PunkWidgets::ClearLastRowTooltipTarget();
+    va_list args;
+    va_start(args, fmt);
+    if (fmt[0] == '%' && fmt[1] == 's' && fmt[2] == 0)
+        ::ImGui::TextDisabled("%s", MenuLocale::Text(va_arg(args, const char*)));
+    else if (std::strchr(fmt, '%') == nullptr)
+        ::ImGui::TextDisabled("%s", MenuLocale::Text(fmt));
+    else
+        ::ImGui::TextDisabledV(MenuLocale::Text(fmt), args);
+    va_end(args);
+}
+
+inline void TextWrapped(const char* fmt, ...)
+{
+    g_lastWasFullWidthRow = false;
+    if (g_embedded)
+        PunkWidgets::ClearLastRowTooltipTarget();
+    va_list args;
+    va_start(args, fmt);
+    if (fmt[0] == '%' && fmt[1] == 's' && fmt[2] == 0)
+        ::ImGui::TextWrapped("%s", MenuLocale::Text(va_arg(args, const char*)));
+    else if (std::strchr(fmt, '%') == nullptr)
+        ::ImGui::TextWrapped("%s", MenuLocale::Text(fmt));
+    else
+        ::ImGui::TextWrappedV(MenuLocale::Text(fmt), args);
+    va_end(args);
+}
+
+inline void TextColored(const ImVec4& col, const char* fmt, ...)
+{
+    g_lastWasFullWidthRow = false;
+    if (g_embedded)
+        PunkWidgets::ClearLastRowTooltipTarget();
+    va_list args;
+    va_start(args, fmt);
+    if (fmt[0] == '%' && fmt[1] == 's' && fmt[2] == 0)
+        ::ImGui::TextColored(col, "%s", MenuLocale::Text(va_arg(args, const char*)));
+    else if (std::strchr(fmt, '%') == nullptr)
+        ::ImGui::TextColored(col, "%s", MenuLocale::Text(fmt));
+    else
+        ::ImGui::TextColoredV(col, MenuLocale::Text(fmt), args);
+    va_end(args);
+}
+} // namespace DlssNrPunkShim
+
+#undef ImGui
+#define ImGui DlssNrPunkShim
+#define ScopedCollapsingHeader DlssNrPunkShim::PunkScopedCollapsingHeader
 
 namespace DlssNr
 {
@@ -36,10 +452,20 @@ namespace DlssNr
 // The "(?)" marker every control carries, matching the rest of the menu.
 static void HelpMarker(const char* tip)
 {
+    if (DlssNrPunkShim::g_embedded)
+    {
+        if (DlssNrPunkShim::g_lastWidgetHidden)
+            return;
+        PunkWidgets::AttachLastRowTooltip(MenuLocale::Text(tip));
+        return;
+    }
+
     ImGui::SameLine();
     ImGui::TextDisabled("(?)");
 
-    if (ImGui::IsItemHovered())
+    constexpr ImGuiHoveredFlags kTipFlags = ImGuiHoveredFlags_DelayNormal | ImGuiHoveredFlags_Stationary |
+                                            ImGuiHoveredFlags_NoSharedDelay | ImGuiHoveredFlags_AllowWhenDisabled;
+    if (ImGui::IsItemHovered(kTipFlags))
     {
         ImGui::BeginTooltip();
         ImGui::PushTextWrapPos(ImGui::GetFontSize() * 40.0f);
@@ -53,6 +479,8 @@ static void HelpMarker(const char* tip)
 // ItemSpacing; these gaps keep version / combo / checkbox from colliding.
 static void HGap(float em)
 {
+    if (DlssNrPunkShim::g_embedded && DlssNrPunkShim::g_lastWidgetHidden)
+        return;
     ImGui::SameLine();
     ImGui::Dummy(ImVec2(ImGui::GetFontSize() * em, 0.0f));
     ImGui::SameLine();
@@ -534,7 +962,9 @@ static void MochizukiNetworkControls(Config* config)
                 config->MochizukiOriginalModel = i >= 2;
                 config->MochizukiExperimental = i == 1;
             }
-            if (choices[i].why && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+            if (choices[i].why &&
+                ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal | ImGuiHoveredFlags_Stationary |
+                                     ImGuiHoveredFlags_NoSharedDelay | ImGuiHoveredFlags_AllowWhenDisabled))
                 ImGui::SetTooltip("%s", choices[i].why);
         }
         ImGui::EndCombo();
@@ -809,14 +1239,19 @@ static void RuntimeCombo(Config* config)
         { Kind::Lmxxf, "lmxxf", "lmxxf", L"LmxxfNrRuntime.dll" },
         { Kind::Mochizuki, "mochizuki", "mochizuki", L"MochizukiNrRuntime.dll" },
         { Kind::Lmxxf, "rdna2", "RDNA2 (HexNeural)", L"Rdna2NrRuntime.dll" },
+        { Kind::Off, "off", "Off (disabled)", nullptr },
     };
     std::error_code ec;
     const auto dir = Util::DllPath().parent_path();
     bool installed[std::size(runtimes)] {};
     int count = 0;
     for (size_t i = 0; i < std::size(runtimes); ++i)
-        count += installed[i] = std::filesystem::exists(dir / runtimes[i].file, ec);
-    if (count < 2)
+    {
+        installed[i] = runtimes[i].file == nullptr ? true : std::filesystem::exists(dir / runtimes[i].file, ec);
+        if (runtimes[i].file != nullptr && installed[i])
+            ++count;
+    }
+    if (count < 1)
         return;
     const Kind running = DlssNr::Backend::ActiveKindFromConfig();
     const std::string raw = config->NrBackend.value_or_default();
@@ -997,23 +1432,205 @@ void RenderBasicMenu(Config* config)
     ImGui::TextDisabled("Everything else is under Advanced.");
 }
 
-void RenderMenu(Config* config, float menuResScale)
+static void HashMixBytes(uint64_t& h, const void* data, size_t size)
 {
-
-    // DLSS Neural Rendering -----------------------------
-    ImGui::Spacing();
-    // Open from the start: it is the whole of the Neural tab.
-    if (auto ch = ScopedCollapsingHeader("DLSS Neural Rendering", ImGuiTreeNodeFlags_DefaultOpen); ch.IsHeaderOpen())
+    const auto* p = static_cast<const uint8_t*>(data);
+    for (size_t i = 0; i < size; ++i)
     {
-        ScopedIndent indent {};
-        ImGui::Spacing();
+        h ^= p[i];
+        h *= 1099511628211ull;
+    }
+}
 
+template <class Opt> static void HashOpt(uint64_t& h, const Opt& opt)
+{
+    const uint8_t has = opt.has_value() ? 1u : 0u;
+    HashMixBytes(h, &has, sizeof(has));
+    if (opt.has_value())
+    {
+        const auto& v = opt.value();
+        if constexpr (std::is_same_v<std::decay_t<decltype(v)>, std::string>)
+        {
+            const size_t n = v.size();
+            HashMixBytes(h, &n, sizeof(n));
+            if (n)
+                HashMixBytes(h, v.data(), n);
+        }
+        else
+        {
+            HashMixBytes(h, &v, sizeof(v));
+        }
+    }
+}
+
+static uint64_t NrRestartFingerprint(const Config* c)
+{
+    uint64_t h = 14695981039346656037ull;
+    HashOpt(h, c->NrBackend);
+    HashOpt(h, c->DlssNrPresent);
+    HashOpt(h, c->MochizukiPlacement);
+    HashOpt(h, c->MochizukiAco);
+    HashOpt(h, c->MochizukiRdna2Int8);
+    HashOpt(h, c->AmdGraphicsWait);
+    return h;
+}
+
+static uint64_t NrConfigFingerprint(const Config* c)
+{
+    uint64_t h = NrRestartFingerprint(c);
+    HashOpt(h, c->DlssNrEnabled);
+    HashOpt(h, c->DlssNrRunBeforeSr);
+    HashOpt(h, c->DlssNrApplyAfterRR);
+    HashOpt(h, c->DlssNrRRPasses);
+    HashOpt(h, c->DlssNrRRWorkingScale);
+    HashOpt(h, c->DlssNrToggleKey);
+    HashOpt(h, c->DlssNrTransferStrength);
+    HashOpt(h, c->DlssNrColourStrength);
+    HashOpt(h, c->DlssNrMaxRatio);
+    HashOpt(h, c->DlssNrTransfer);
+    HashOpt(h, c->DlssNrDebugView);
+    HashOpt(h, c->DlssNrCompare);
+    HashOpt(h, c->DlssNrCompareSplit);
+    HashOpt(h, c->DlssNrCompareZoom);
+    HashOpt(h, c->DlssNrCompareSwap);
+    HashOpt(h, c->DlssNrCompareTags);
+    HashOpt(h, c->DlssNrTagScale);
+    HashOpt(h, c->DlssNrBadge);
+    HashOpt(h, c->DlssNrBadgeCorner);
+    HashOpt(h, c->DlssNrBadgeScale);
+    HashOpt(h, c->DlssNrWorkingScale);
+    HashOpt(h, c->DlssNrScalingDownscaler);
+    HashOpt(h, c->DlssNrPasses);
+    HashOpt(h, c->DlssNrUnlockPasses);
+    HashOpt(h, c->DlssNrPassOverrides);
+    HashOpt(h, c->DlssNrApplyModel);
+    HashOpt(h, c->DlssNrPreset);
+    HashOpt(h, c->DlssNrStyle);
+    HashOpt(h, c->DlssNrIntensity);
+    HashOpt(h, c->DlssNrLocalStructure);
+    HashOpt(h, c->DlssNrLocalTone);
+    HashOpt(h, c->DlssNrSkinStructure);
+    HashOpt(h, c->DlssNrAutoMask);
+    HashOpt(h, c->DlssNrHoldFrame);
+    HashOpt(h, c->DlssNrRenoComposition);
+    HashOpt(h, c->DlssNrRenoIntensity);
+    HashOpt(h, c->DlssNrRenoGuard);
+    HashOpt(h, c->DlssNrRenoColour);
+    HashOpt(h, c->DlssNrRenoChromaClamp);
+    HashOpt(h, c->DlssNrRenoPedestal);
+    HashOpt(h, c->NrFoveation);
+    HashOpt(h, c->NrPersonPartition);
+    HashOpt(h, c->NrPersonModel);
+    HashOpt(h, c->NrFaceInputSize);
+    HashOpt(h, c->NrPersonStrength);
+    HashOpt(h, c->NrPersonDetailGain);
+    HashOpt(h, c->NrPersonDebugMask);
+    HashOpt(h, c->AmdEffectStrength);
+    HashOpt(h, c->AmdEncoding);
+    HashOpt(h, c->AmdEveryFrame);
+    HashOpt(h, c->AmdFixedSeed);
+    HashOpt(h, c->AmdSlots);
+    HashOpt(h, c->AmdNrScale);
+    HashOpt(h, c->AmdDynamicScale);
+    HashOpt(h, c->AmdDynamicTargetFps);
+    HashOpt(h, c->AmdQuality);
+    HashOpt(h, c->AmdStyle);
+    HashOpt(h, c->AmdToneCurve);
+    HashOpt(h, c->AmdToneLift);
+    HashOpt(h, c->AmdUseGameExposure);
+    HashOpt(h, c->AmdNeuralLighting);
+    HashOpt(h, c->AmdNeuralLightingStrength);
+    HashOpt(h, c->AmdStabilizerStrength);
+    HashOpt(h, c->AmdStabilizerThreshold);
+    HashOpt(h, c->AmdLookEnabled);
+    HashOpt(h, c->AmdLookMix);
+    HashOpt(h, c->AmdLookMaterialDetail);
+    HashOpt(h, c->AmdLookShapeDefinition);
+    HashOpt(h, c->AmdLookLocalLighting);
+    HashOpt(h, c->AmdLookSkinDetail);
+    HashOpt(h, c->AmdLookSkinSoftness);
+    HashOpt(h, c->AmdLookDetectSkin);
+    HashOpt(h, c->AmdLookSpecularControl);
+    HashOpt(h, c->AmdLookHighlightRollOff);
+    HashOpt(h, c->AmdLookColourSeparation);
+    HashOpt(h, c->AmdLookShadowDepth);
+    HashOpt(h, c->AmdLookAntiHalo);
+    HashOpt(h, c->AmdLookFlatAreaProtection);
+    HashOpt(h, c->AmdLookInspect);
+    HashOpt(h, c->AmdLookTone);
+    HashOpt(h, c->AmdLookExposureEV);
+    HashOpt(h, c->AmdLookContrast);
+    HashOpt(h, c->AmdLookSaturation);
+    HashOpt(h, c->AmdLookHighlightCompression);
+    HashOpt(h, c->AmdRtgiEnabled);
+    HashOpt(h, c->AmdRtgiQuality);
+    HashOpt(h, c->AmdRtgiDenoiser);
+    HashOpt(h, c->AmdRtgiInspect);
+    HashOpt(h, c->AmdRtgiContact);
+    HashOpt(h, c->AmdRtgiSaturation);
+    HashOpt(h, c->AmdRtgiRadius);
+    HashOpt(h, c->AmdRtgiMix);
+    HashOpt(h, c->AmdRtgiLighting);
+    HashOpt(h, c->AmdRtgiOcclusion);
+    HashOpt(h, c->AmdRtgiAmbient);
+    HashOpt(h, c->AmdRtgiThickness);
+    HashOpt(h, c->AmdRtgiSmoothness);
+    HashOpt(h, c->AmdRtgiFade);
+    HashOpt(h, c->AmdRtgiFov);
+    HashOpt(h, c->AmdRtgiFarPlane);
+    HashOpt(h, c->LmxxfTemporal);
+    HashOpt(h, c->LmxxfSmoothStrength);
+    HashOpt(h, c->LmxxfSmoothThreshold);
+    HashOpt(h, c->LmxxfSmoothResidual);
+    HashOpt(h, c->LmxxfStyle);
+    HashOpt(h, c->LmxxfVitReuse);
+    HashOpt(h, c->LmxxfCompact1080);
+    HashOpt(h, c->LmxxfOriginalModel);
+    HashOpt(h, c->LmxxfPassEstimate);
+    HashOpt(h, c->LmxxfSkinProtect);
+    HashOpt(h, c->LmxxfAutoExposure);
+    HashOpt(h, c->MochizukiTemporal);
+    HashOpt(h, c->MochizukiHistoryStrength);
+    HashOpt(h, c->MochizukiJitterHistory);
+    HashOpt(h, c->MochizukiHistoryPrecision);
+    HashOpt(h, c->MochizukiNoiseEveryFrame);
+    HashOpt(h, c->MochizukiStabilizerStrength);
+    HashOpt(h, c->MochizukiStabilizerThreshold);
+    HashOpt(h, c->MochizukiDynamicResolution);
+    HashOpt(h, c->MochizukiApplyModel);
+    HashOpt(h, c->MochizukiStyleGrade);
+    HashOpt(h, c->MochizukiInt4);
+    HashOpt(h, c->MochizukiOptimizedLayers);
+    HashOpt(h, c->MochizukiOriginalModel);
+    HashOpt(h, c->MochizukiExperimental);
+    HashOpt(h, c->MochizukiPreprocess);
+    HashOpt(h, c->MochizukiPreprocessExposure);
+    HashOpt(h, c->MochizukiPreprocessBias);
+    HashOpt(h, c->MochizukiPreprocessCurve);
+    HashOpt(h, c->MochizukiPreprocessContrast);
+    HashOpt(h, c->MochizukiPreprocessSaturation);
+    HashOpt(h, c->MochizukiPreprocessInverse);
+#define MZR_F(name, def, lo, hi, group, label, member, help) HashOpt(h, c->name);
+#define MZR_U MZR_F
+#define MZR_B MZR_F
+#include "backend/MochizukiRenoKeys.inc"
+#undef MZR_F
+#undef MZR_U
+#undef MZR_B
+    return h;
+}
+
+static void RenderMenuBody(Config* config, float menuResScale, bool embeddedInPunkMenu)
+{
         bool enabled = config->DlssNrEnabled.value_or_default();
-        if (ImGui::Checkbox("Enable NR", &enabled))
-            config->DlssNrEnabled = enabled;
-        // The same binding as Neural Rendering in Keybinds, with a state and ID of its own.
-        ImGui::SameLine(0.0f, 16.0f * menuResScale);
-        MenuCommon::RenderKeybind("Toggle key##DlssNrMenu", 16, config->DlssNrToggleKey);
+        if (!embeddedInPunkMenu)
+        {
+            if (ImGui::Checkbox("Enable NR", &enabled))
+                config->DlssNrEnabled = enabled;
+            // The same binding as Neural Rendering in Keybinds, with a state and ID of its own.
+            ImGui::SameLine(0.0f, 16.0f * menuResScale);
+            MenuCommon::RenderKeybind("Toggle key##DlssNrMenu", 16, config->DlssNrToggleKey);
+        }
         if (!enabled)
             if (const auto note = DlssNr::AmdBridge::StandDownNote(); !note.empty())
             {
@@ -1022,19 +1639,22 @@ void RenderMenu(Config* config, float menuResScale)
                 ImGui::PopStyleColor();
             }
         bool present = config->DlssNrPresent.value_or_default();
-        if (ImGui::Checkbox("NR without upscaling (D3D9/D3D11/D3D12/Vulkan/OpenGL)", &present))
-            config->DlssNrPresent = present;
-        HelpMarker("Runs NR on the D3D9, D3D11, D3D12, Vulkan or OpenGL frame when the game has no upscaler."
-                   "\nRequires the danielblnc AMD runtime. The HUD is included."
-                   "\nFidelityFX estimates motion. D3D11 uses a bound shader-readable depth buffer when available."
-                   "\nVulkan shares the image with D3D12 when the driver permits; otherwise host readback adds latency."
-                   "\nA classic D3D9 device copies each frame through system memory; D3D9Ex shares it with D3D12."
-                   "\nOpenGL needs OptiScaler installed as opengl32.dll and shares the back buffer with D3D12."
-                   "\nScene cuts reset history; the runtime noise seed is fixed on supported versions.");
-        if (const auto kind = DlssNr::Backend::ActiveKindFromConfig();
-            present && !DlssNr::Backend::PresentRuntimeSupported())
+        if (!embeddedInPunkMenu)
+        {
+            if (ImGui::Checkbox("NR without upscaling (D3D9/D3D11/D3D12/Vulkan/OpenGL)", &present))
+                config->DlssNrPresent = present;
+            HelpMarker("Runs NR on the D3D9, D3D11, D3D12, Vulkan or OpenGL frame when the game has no upscaler."
+                       "\nRequires the danielblnc AMD runtime. The HUD is included."
+                       "\nFidelityFX estimates motion. D3D11 uses a bound shader-readable depth buffer when available."
+                       "\nVulkan shares the image with D3D12 when the driver permits; otherwise host readback adds latency."
+                       "\nA classic D3D9 device copies each frame through system memory; D3D9Ex shares it with D3D12."
+                       "\nOpenGL needs OptiScaler installed as opengl32.dll and shares the back buffer with D3D12."
+                       "\nScene cuts reset history; the runtime noise seed is fixed on supported versions.");
+        }
+        const auto activeKind = DlssNr::Backend::ActiveKindFromConfig();
+        if (present && !DlssNr::Backend::PresentRuntimeSupported())
             ImGui::TextColored(ImVec4(0.95f, 0.70f, 0.20f, 1.0f), "%s",
-                               kind == DlssNr::Backend::Kind::Off
+                               activeKind == DlssNr::Backend::Kind::Off
                                    ? "NR without upscaling runs on the danielblnc and mochizuki runtimes. NrBackend"
                                      "\nis off, so this session runs no NR."
                                    : "NR without upscaling runs on the danielblnc and mochizuki runtimes. lmxxf runs"
@@ -1045,8 +1665,17 @@ void RenderMenu(Config* config, float menuResScale)
                 ImVec4(0.95f, 0.70f, 0.20f, 1.0f), "%s",
                 "This game has an upscaler, and NR runs inside it. NR without upscaling still sets XeFG's"
                 "\nmotion vector options for frame generation; turn it off for this game.");
+        if (activeKind == DlssNr::Backend::Kind::Off)
+        {
+            if (!embeddedInPunkMenu)
+                RuntimeCombo(config);
+            ImGui::TextColored(ImVec4(0.95f, 0.70f, 0.20f, 1.0f),
+                               "Neural Rendering runtime is Off (NrBackend=off) for this session.");
+            ImGui::TextDisabled("Select lmxxf, Mochizuki or danielblnc, save settings, and restart the game to load it.");
+            return;
+        }
         // Up here beside the switches people try first, not under the mochizuki page's model controls.
-        if (DlssNr::Backend::ActiveKindFromConfig() == DlssNr::Backend::Kind::Mochizuki)
+        if (activeKind == DlssNr::Backend::Kind::Mochizuki)
             MochizukiNetworkControls(config);
 
         bool badge = config->DlssNrBadge.value_or_default();
@@ -1069,7 +1698,20 @@ void RenderMenu(Config* config, float menuResScale)
                 config->DlssNrBadgeScale = std::clamp(badgeScale, 0.5f, 3.0f);
         }
 
-        RuntimeCombo(config);
+        if (!embeddedInPunkMenu)
+            RuntimeCombo(config);
+
+        if (!DlssNr::AmdBridge::HasFiles() && IdentifyGpu::getPrimaryGpu().vendorId == VendorId::AMD)
+        {
+            const char* missingFile =
+                activeKind == DlssNr::Backend::Kind::Mochizuki ? "MochizukiNrRuntime.dll"
+                : activeKind == DlssNr::Backend::Kind::Lmxxf   ? "LmxxfNrRuntime.dll"
+                                                               : "dlssnr_amd_pass1.dll";
+            ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.35f, 1.0f),
+                               "Selected AMD NR runtime file is missing: %s", missingFile);
+            ImGui::TextDisabled("Install the runtime files beside OptiScaler.dll or pick another runtime, save and restart.");
+            return;
+        }
 
         // lmxxf picks its own network tier from the input size and runs only before Super
         // Resolution, so none of the controls below reach it: resolution, slots, wait mode,
@@ -1469,21 +2111,30 @@ void RenderMenu(Config* config, float menuResScale)
             {
                 ScopedIndent indent {};
                 MochizukiRenoGroup(config, 7);
-                // ACO: the RX 6000 network takes dlssnr-amd\aco-gfx103x when it is there (MochizukiNrRuntime.cpp
-                // Rdna2Aco); none is made for the RX 7000 one yet. Neither has an int4 variant.
+                // ACO: the FP16 networks take their own bundle, read once a process (MochizukiNrRuntime.cpp Rdna3Aco,
+                // Rdna2Aco); without it the key changes nothing. The installer ships aco-gfx11, aco-gfx103x only kits.
                 const bool rx6000 = fp16Net && !std::strcmp(card, "RX 6000");
-                ImGui::BeginDisabled(fp16Net && !rx6000);
+                const wchar_t* bundle = rx6000 ? L"aco-gfx103x" : L"aco-gfx11";
+                std::error_code ec;
+                const auto bundleDir = Util::DllPath().parent_path() / L"dlssnr-amd" / bundle;
+                const bool acoFiles = !fp16Net || (std::filesystem::exists(bundleDir / L"records", ec) &&
+                                                   std::filesystem::exists(bundleDir / L"shaders", ec));
+                ImGui::BeginDisabled(!acoFiles);
                 bool aco = config->MochizukiAco.value_or_default();
                 if (ImGui::Checkbox("ACO machine code (restart)", &aco))
                     config->MochizukiAco = aco;
                 ImGui::EndDisabled();
                 const std::string acoOff = MenuLocale::Printf(
-                    "Not on the %s: ACO's machine code is made for the RX 9000 only, so the\ndriver compiles "
-                    "the %s network.", card, card);
-                HelpMarker(rx6000 ? "On the RX 6000: runs ACO's gfx10.3 machine code when dlssnr-amd\\aco-gfx103x is"
-                                    "\ninstalled (experimental); without it, or with this off, the driver compiles the"
-                                    "\nnetwork. Save Settings and start the game again to apply it."
-                           : fp16Net ? acoOff.c_str()
+                    "Not on this install: dlssnr-amd\\%s is missing, so the driver compiles\nthe %s network.",
+                    rx6000 ? "aco-gfx103x" : "aco-gfx11", card);
+                HelpMarker(!acoFiles ? acoOff.c_str()
+                           : rx6000 ? "On the RX 6000: runs ACO's gfx10.3 machine code when dlssnr-amd\\aco-gfx103x is"
+                                      "\ninstalled (experimental); without it, or with this off, the driver compiles the"
+                                      "\nnetwork. Save Settings and start the game again to apply it."
+                           : fp16Net ? "On the RX 7000: ACO's machine code runs the kernels where it is faster, while the"
+                                       "\nnetwork is between 1152x648 and 2560x1440; the driver compiles the rest. Off: the"
+                                       "\ndriver compiles the whole network, slower, useful to rule ACO out when something"
+                                       "\nlooks wrong. Save Settings and start the game again to apply it."
                                  : "Runs the network as machine code made in advance by ACO, the Linux driver's compiler,"
                                    "\ninstead of compiling it with AMD's Windows one: about a fifth faster, the same picture."
                                    "\nCC_SMALL_FP8_EXPERIMENTAL and CC_SILVER_AARDWOLD_OPTIMIZED need it. Tested by its"
@@ -1582,6 +2233,22 @@ void RenderMenu(Config* config, float menuResScale)
             HelpMarker(haveVer ? "NR runtime: danielblnc (DLSS-NR-on-AMD)."
                                : "NR runtime: pass1 not identified yet.");
             ResetAllButton("danielblnc", config, ResetDaniel);
+
+            if (AmdPreSr::NrRefusedOnHostD3d12())
+            {
+                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.4f, 0.35f, 1.0f));
+                ImGui::TextWrapped("danielblnc's NR is off: its host runs on D3D12 for NeuralHub's DLSS-FG.");
+                ImGui::PopStyleColor();
+                ImGui::TextDisabled("For NR pick Mochizuki or lmxxf, or set [DlssNr] HostComputeBackend=HIP (no DLSS-FG),\n"
+                                    "then save settings and restart the game.");
+            }
+            if (!haveVer)
+            {
+                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.95f, 0.70f, 0.20f, 1.0f));
+                ImGui::TextWrapped("dlssnr_amd_pass1.dll did not match a known runtime layout hash; "
+                                   "runtime-specific controls (Effect strength, DLSS 5 mode, Style, Tone curve, Black lift, Exposure) stay disabled.");
+                ImGui::PopStyleColor();
+            }
         }
 
         // The final image runs only in a danielblnc session without an upscaler; otherwise the upscaler path does.
@@ -2224,7 +2891,8 @@ void RenderMenu(Config* config, float menuResScale)
 
             ImGui::SameLine();
             ImGui::TextDisabled("(?)");
-            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal | ImGuiHoveredFlags_Stationary |
+                                     ImGuiHoveredFlags_NoSharedDelay | ImGuiHoveredFlags_AllowWhenDisabled))
                 ImGui::SetTooltip("The whole pass: the staging copies and the resolve as well as the"
                                   "\nmodel. Timing only the model would flatter the number."
                                   "\n\nCompare it against the frame time at the bottom of this window to"
@@ -3420,6 +4088,101 @@ void RenderMenu(Config* config, float menuResScale)
                    "\ncentred on grey. A flat grey frame there means it is doing nothing.");
 
         ImGui::PopItemWidth();
+}
+
+void RenderMenu(Config* config, float menuResScale, bool embeddedInPunkMenu, bool* outChanged, bool* outNeedsRestart)
+{
+    if (outChanged)
+        *outChanged = false;
+    if (outNeedsRestart)
+        *outNeedsRestart = false;
+
+    const uint64_t beforeHash = NrConfigFingerprint(config);
+    const uint64_t beforeRestart = NrRestartFingerprint(config);
+    struct ChangeGuard
+    {
+        Config* cfg;
+        uint64_t before;
+        uint64_t beforeRestartHash;
+        bool* changedOut;
+        bool* restartOut;
+        ~ChangeGuard()
+        {
+            if (NrConfigFingerprint(cfg) != before)
+            {
+                if (changedOut)
+                    *changedOut = true;
+                if (restartOut && NrRestartFingerprint(cfg) != beforeRestartHash)
+                    *restartOut = true;
+            }
+        }
+    } guard { config, beforeHash, beforeRestart, outChanged, outNeedsRestart };
+
+    if (embeddedInPunkMenu)
+    {
+        struct EmbeddedScope
+        {
+            bool prevEmbedded;
+            bool prevRow;
+            bool prevHidden;
+            uint8_t prevMask;
+            EmbeddedScope()
+                : prevEmbedded(DlssNrPunkShim::g_embedded), prevRow(DlssNrPunkShim::g_lastWasFullWidthRow),
+                  prevHidden(DlssNrPunkShim::g_lastWidgetHidden), prevMask(DlssNrPunkShim::g_runtimeMask)
+            {
+                DlssNrPunkShim::g_embedded = true;
+                DlssNrPunkShim::g_lastWasFullWidthRow = false;
+                DlssNrPunkShim::g_lastWidgetHidden = false;
+                DlssNrPunkShim::g_unavailableItems.clear();
+                using DlssNr::Backend::Kind;
+                const Kind kind = DlssNr::Backend::ActiveKindFromConfig();
+                if (kind == Kind::Daniel)
+                {
+                    const char* rt = DlssNr::AmdBridge::RuntimeName();
+                    DlssNrPunkShim::g_runtimeMask =
+                        (rt == nullptr || std::strcmp(rt, "0.9.0") == 0) ? PunkUiStatus::kDaniel : PunkUiStatus::kNone;
+                }
+                else if (kind == Kind::Mochizuki)
+                {
+                    DlssNrPunkShim::g_runtimeMask = PunkUiStatus::kMochizuki;
+                }
+                else if (kind == Kind::Lmxxf)
+                {
+                    DlssNrPunkShim::g_runtimeMask = PunkUiStatus::kLmxxf;
+                }
+                else
+                {
+                    DlssNrPunkShim::g_runtimeMask = PunkUiStatus::kNone;
+                }
+                PunkWidgets::ClearLastRowTooltipTarget();
+            }
+            ~EmbeddedScope()
+            {
+                DlssNrPunkShim::g_embedded = prevEmbedded;
+                DlssNrPunkShim::g_lastWasFullWidthRow = prevRow;
+                DlssNrPunkShim::g_lastWidgetHidden = prevHidden;
+                DlssNrPunkShim::g_runtimeMask = prevMask;
+                PunkWidgets::ClearLastRowTooltipTarget();
+            }
+        } embeddedGuard {};
+
+        RenderMenuBody(config, menuResScale, true);
+        if (!DlssNrPunkShim::g_unavailableItems.empty())
+        {
+            PunkWidgets::NrUnavailableDrawer(DlssNrPunkShim::g_unavailableItems.data(),
+                                             static_cast<int>(DlssNrPunkShim::g_unavailableItems.size()));
+        }
+        return;
+    }
+
+    // DLSS Neural Rendering -----------------------------
+    ImGui::Spacing();
+    // Open from the start: it is the whole of the Neural tab.
+    if (auto ch = ScopedCollapsingHeader("DLSS Neural Rendering", ImGuiTreeNodeFlags_DefaultOpen); ch.IsHeaderOpen())
+    {
+        ScopedIndent indent {};
+        ImGui::Spacing();
+        RenderMenuBody(config, menuResScale, false);
     }
 }
 

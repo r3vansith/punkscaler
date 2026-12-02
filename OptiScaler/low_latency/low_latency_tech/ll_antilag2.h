@@ -24,6 +24,12 @@ class AntiLag2 : public LowLatencyTech
     std::atomic<uint64_t> last_present_marker_framecount = 0;
     const uint64_t present_marker_stall_threshold = 3;
 
+    // Tracks whether amdxc64's AntiLag 2 context was last told the present was an interpolated FG frame.
+    // Must be cleared back to false before disabling/deiniting or exiting FG so the driver never stalls presents.
+    std::atomic<bool> last_fg_interpolated = false;
+    uint64_t previous_frame_id = 0;
+    bool has_previous_frame_id = false;
+
     HRESULT al2_sleep();
 
   public:

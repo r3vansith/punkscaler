@@ -3707,10 +3707,11 @@ void EvaluateAtSeam(ID3D12GraphicsCommandList* cmdList, NVSDK_NGX_Parameter* par
 
     const Config& cfg = *Config::Instance();
 
-    if (!cfg.DlssNrEnabled.value_or_default())
+    const bool backendOff = DlssNr::Backend::ActiveKindFromConfig() == DlssNr::Backend::Kind::Off;
+    if (!cfg.DlssNrEnabled.value_or_default() || backendOff)
     {
         DlssNr::AmdBridge::InvalidateHistory();
-        ReportSkipOnce("it is switched off");
+        ReportSkipOnce(backendOff ? "NrBackend is off" : "it is switched off");
         return;
     }
 

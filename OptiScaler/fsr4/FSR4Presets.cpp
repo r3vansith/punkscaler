@@ -156,7 +156,10 @@ void* FindCreateModel(HMODULE module)
 
     if (candidates.size() != 1)
     {
-        LOG_ERROR("Expected one model creation call in FSR 4 dispatch, found {}", candidates.size());
+        if (candidates.empty())
+            LOG_DEBUG("No FSR 4 model creation call found in module dispatch");
+        else
+            LOG_ERROR("Expected one model creation call in FSR 4 dispatch, found {}", candidates.size());
         return nullptr;
     }
 
@@ -187,14 +190,30 @@ void FSR4Presets::Hook(HMODULE module)
     auto createModel = FindCreateModel(module);
     if (createModel == nullptr)
     {
-        LOG_ERROR("Couldn't find FSR 4 preset selection in {}", moduleName);
+        if (_stricmp(moduleName.c_str(), "amdxcffx64.dll") == 0)
+            LOG_ERROR("Couldn't find FSR 4 preset selection in {}", moduleName);
+        else
+            LOG_DEBUG("No FSR 4 preset selection in loader module {}", moduleName);
         return;
     }
 
     auto index = std::distance(hookedModules.begin(), freeSlot);
     freeSlot->o_CreateModel = reinterpret_cast<PFN_CreateModel>(createModel);
 
-    DetourTransactionBegin();
+    LONG beginRes = ERROR_INVALID_OPERATION;
+    for (int attempt = 0; attempt < 40; ++attempt)
+    {
+        beginRes = DetourTransactionBegin();
+        if (beginRes == NO_ERROR)
+            break;
+        Sleep(1);
+    }
+    if (beginRes != NO_ERROR)
+    {
+        LOG_ERROR("Failed to begin detour transaction: {:X}", beginRes);
+        freeSlot->o_CreateModel = nullptr;
+        return;
+    }
     DetourUpdateThread(GetCurrentThread());
     DetourAttach(&(PVOID&) freeSlot->o_CreateModel, createModelDetours[index]);
 

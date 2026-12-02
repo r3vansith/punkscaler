@@ -17,6 +17,9 @@
 #include <framegen/IFGFeature_Dx12.h>
 #include <nvapi/fakenvapi.h>
 #include <dlssnr/amd/AmdBridge.h>
+#include <framegen/nvngx/Nvngx_FG.h>
+#include <hooks/Reflex_Hooks.h>
+#include <framegen/openfg/OpenFG_Pacer.h>
 
 #include <deque>
 
@@ -305,6 +308,27 @@ bool InputCommon::neuralhub_multi_frame()
     return served;
 }
 
+bool InputCommon::dlssg_multi_frame()
+{
+    static bool s_lastResult = false;
+    if (Nvngx_FG::IsHotSwapPending())
+        return s_lastResult;
+
+    const auto& state = State::Instance();
+    bool res = false;
+    if (state.dlssgLastSetMode == sl::DLSSGMode::eDynamic)
+        res = true;
+    else if (state.dlssgLastSetMode == sl::DLSSGMode::eOn && state.dlssgLastSetFrames > 1)
+        res = true;
+    else if (state.dlssgLastSetMode != sl::DLSSGMode::eOff && state.dlssgDetectedInterpolationCount > 1)
+        res = true;
+    else
+        res = neuralhub_multi_frame();
+
+    s_lastResult = res;
+    return res;
+}
+
 LowLatencyInput InputCommon::default_input()
 {
     // With the XeFG input the game's own low latency for its frame generation is XeLL, Reflex markers it also sends
@@ -492,26 +516,29 @@ bool InputCommon::update_low_latency_tech(IUnknown* pDevice, API api, std::optio
     if (forced.has_value())
         desiredMode = *forced;
 
-    // NeuralHub's DLSS-FG at 3X and up: LatencyFlex, force disabled by update(), as 0.5.7's fakenvapi had it. A force
-    // disabled AntiLag 2 still sends frame types and frame ends to the driver, 0.5.7 had no AntiLag 2 context there.
-    // Back to AntiLag 2 at 2X or off, leaving it goes through the delay_deinit below.
+    // DLSS-FG at 3X+ or Dynamic MFG on AMD (both NeuralHub and NVNGX replacement providers like
+    // DLSSG-XeFG, Apex NR FG, XeMFG XMX, Combo, DLSS Enabler): switch off AntiLag 2 to FpsLimiter
+    // because an active amdxc64 AntiLag 2 context desyncs/stalls presents with >1 generated frame
+    // or variable DMFG bursts, and LatencyFlex's estimator degrades FPS when ForceReflex=ForceEnable.
+    // FpsLimiter has zero driver/heuristic overhead and keeps clean VRR cap pacing without falling back
+    // to swapchain busywait sleeps. Return cleanly to AntiLag 2 at 2X or off.
     if (!forced.has_value() && !mode.has_value() && api != API::Vulkan && desiredMode == LowLatencyMode::AntiLag2)
     {
-        static std::atomic_bool lastNeuralHub = false;
-        bool neuralHub = neuralhub_multi_frame();
+        static std::atomic_bool lastDlssgMultiFrame = false;
+        const bool multiFrameDlssg = dlssg_multi_frame();
 
-        if (lastNeuralHub.exchange(neuralHub) != neuralHub)
+        if (lastDlssgMultiFrame.exchange(multiFrameDlssg) != multiFrameDlssg)
         {
             auto& state = State::Instance();
-            auto count = state.dlssgDetectedInterpolationCount;
+            auto count = (std::max)(state.dlssgDetectedInterpolationCount, state.dlssgLastSetFrames);
             auto at = state.dlssgLastSetMode == sl::DLSSGMode::eDynamic ? std::string("Dynamic")
                       : count > 0                                       ? std::format("{}X", count + 1)
                                                                         : std::string("off");
-            LOG_INFO("NeuralHub DLSS-FG at {}: {}", at, neuralHub ? "LatencyFlex" : "AntiLag2");
+            LOG_INFO("DLSS-FG at {}: {}", at, multiFrameDlssg ? "FpsLimiter (bypass AntiLag2)" : "AntiLag2");
         }
 
-        if (neuralHub)
-            desiredMode = LowLatencyMode::LatencyFlex;
+        if (multiFrameDlssg)
+            desiredMode = LowLatencyMode::FpsLimiter;
     }
 
     desiredMode = for_api(desiredMode, api);
@@ -574,7 +601,7 @@ bool InputCommon::update_low_latency_tech(IUnknown* pDevice, API api, std::optio
                 al2 = true;
         }
 
-        if (al2)
+        if (al2 && State::Instance().activeFgOutput == FGOutput::FSRFG)
         {
             delay_deinit = 50;
         }
@@ -705,6 +732,11 @@ InputResult InputCommon::set_marker(const InputContext& inputContext, IUnknown* 
 
         add_marker_to_report(marker_params);
     }
+
+    // OpenFG's pacer times the game's frame against the GPU (frame timing report, frame brake)
+    if (State::Instance().openFgActive && (marker_params.marker_type == MarkerType::SIMULATION_START ||
+                                           marker_params.marker_type == MarkerType::RENDERSUBMIT_START))
+        OpenFG::PacerGameMarker(marker_params.marker_type == MarkerType::SIMULATION_START ? 0 : 1, marker_params.frame_id);
 
     if (!toOutput)
         return InputResult::Ok;
@@ -1237,30 +1269,48 @@ void InputCommon::fg_output_present(ID3D12CommandQueue* presentQueue, bool prese
 // the presents themselves do: the first of each batch as the real frame.
 bool InputCommon::dlssg_types_presents()
 {
-    auto fgOutput = State::Instance().activeFgOutput;
+    const auto& state = State::Instance();
+    auto fgOutput = state.activeFgOutput;
 
     return activeOutput == LowLatencyMode::AntiLag2 && fgOutput != FGOutput::FSRFG && fgOutput != FGOutput::XeFG &&
-           State::Instance().dlssgDetectedInterpolationCount > 0;
+           state.dlssgLastSetMode != sl::DLSSGMode::eOff && state.dlssgLastSetMode != sl::DLSSGMode::eDynamic &&
+           state.dlssgDetectedInterpolationCount == 1;
 }
 
 void InputCommon::dlssg_present()
 {
     // Only the present thread calls this
     static uint32_t presents = 0;
+    static uint32_t lastFrames = 0;
+    static bool wasTyping = false;
+
+    auto tech = currently_active_tech.load();
 
     if (!dlssg_types_presents())
     {
+        if (wasTyping && tech != nullptr && tech->get_mode() == LowLatencyMode::AntiLag2)
+        {
+            // Explicitly clear interpolated frame state in amdxc64 before leaving FG so presents never stall.
+            tech->set_async_marker(nullptr, { 0, MarkerType::OUT_OF_BAND_PRESENT_START, false });
+        }
+        wasTyping = false;
         presents = 0;
+        lastFrames = 0;
         return;
     }
-
-    auto tech = currently_active_tech.load();
 
     if (tech == nullptr)
         return;
 
     auto frames = static_cast<uint32_t>(State::Instance().dlssgDetectedInterpolationCount) + 1;
+    if (frames != lastFrames)
+    {
+        presents = 0;
+        lastFrames = frames;
+    }
+
     bool interpolated = presents++ % frames != 0;
+    wasTyping = true;
 
     tech->set_async_marker(nullptr, { 0, MarkerType::OUT_OF_BAND_PRESENT_START, interpolated });
 }
@@ -1391,29 +1441,34 @@ void InputCommon::update()
         // changed back afterwards. The FPS Limiter doesn't care.
         // NeuralHub's DLSS-FG at 3X and up runs on LatencyFlex, off as in 0.5.7 (update_low_latency_tech), and gets the
         // Force State back at 2X or off
-        bool neuralHub = neuralhub_multi_frame();
-        static std::optional<ForceReflex> neuralHubRestore;
+        const bool multiFrame = dlssg_multi_frame();
+        static std::optional<ForceReflex> multiFrameRestore;
 
         static bool lastMultiFrame = false;
-        bool multiFrame = neuralHub || state.dlssgLastSetMode == sl::DLSSGMode::eDynamic ||
-                          (state.dlssgDetectedInterpolationCount > 1 && activeOutput != LowLatencyMode::AntiLag2);
+
+        const bool antiLag2WillBypassToFpsLimiter =
+            activeOutput == LowLatencyMode::AntiLag2 && output_api != API::Vulkan && !forced_output().has_value();
 
         if (!std::exchange(lastMultiFrame, multiFrame) && multiFrame && activeOutput != LowLatencyMode::Reflex &&
-            activeOutput != LowLatencyMode::FpsLimiter && !xefgPaced &&
+            activeOutput != LowLatencyMode::FpsLimiter && !antiLag2WillBypassToFpsLimiter && !xefgPaced &&
             Config::Instance()->FN_ForceReflex.value_or_default() != ForceReflex::ForceEnable)
         {
-            if (neuralHub)
-                neuralHubRestore = Config::Instance()->FN_ForceReflex.value_or_default();
+            if (!multiFrameRestore.has_value())
+                multiFrameRestore = Config::Instance()->FN_ForceReflex.value_or_default();
 
             LOG_INFO("Multi frame generation, disabling {}", magic_enum::enum_name(activeOutput));
             Config::Instance()->FN_ForceReflex.set_volatile_value(ForceReflex::ForceDisable);
         }
-        else if (!multiFrame && neuralHubRestore.has_value())
+        else if (!multiFrame && multiFrameRestore.has_value())
         {
             if (Config::Instance()->FN_ForceReflex.value_or_default() == ForceReflex::ForceDisable)
-                Config::Instance()->FN_ForceReflex.set_volatile_value(*neuralHubRestore);
+            {
+                LOG_INFO("Restoring low latency Force State after MFG: {}",
+                         magic_enum::enum_name(*multiFrameRestore));
+                Config::Instance()->FN_ForceReflex.set_volatile_value(*multiFrameRestore);
+            }
 
-            neuralHubRestore.reset();
+            multiFrameRestore.reset();
         }
 
         // OptiScaler's XeFG can start and stop at any time
@@ -1481,6 +1536,17 @@ void InputCommon::update()
         else if (fgActive)
         {
             interval *= fg->GetInterpolatedFrameCount() + 1;
+        }
+        else if (state.dlssgLastSetMode == sl::DLSSGMode::eDynamic)
+        {
+            // Dynamic MFG varies generated frames per burst to hit its target FPS; multiplying the base
+            // frame sleep interval by a peak/stale count would throttle base FPS unnecessarily.
+            interval = 0;
+        }
+        else if (activeOutput == LowLatencyMode::AntiLag2 && ReflexHooks::dlssgFrameCountToGenerate() > 1)
+        {
+            // Under multi frame DLSSG every present goes to AntiLag 2 as a real frame (ll_antilag2.cpp), so its limit
+            // already holds each present: multiplied by the count it held every present for a whole real frame
         }
         else if (state.dlssgDetectedInterpolationCount > 0)
         {

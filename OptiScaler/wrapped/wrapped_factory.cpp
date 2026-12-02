@@ -4,6 +4,9 @@
 #include <hooks/DxgiFactory_WrappedCalls.h>
 
 #include <detours/detours.h>
+#include <mutex>
+
+static std::mutex s_adapterParentHookMutex;
 
 typedef HRESULT (*PFN_GetParent)(IDXGIAdapter* This, REFIID riid, void** ppParent);
 
@@ -31,23 +34,40 @@ static HRESULT hkGetParent(IDXGIAdapter* This, REFIID riid, void** ppParent)
 
 static void AttachToAdapter(IDXGIAdapter* adapter)
 {
+    std::lock_guard<std::mutex> lock(s_adapterParentHookMutex);
+
     if (o_GetParent != nullptr)
         return;
 
     // Get the vtable pointer
     PVOID* pVTable = *(PVOID**) adapter;
 
-    o_GetParent = (PFN_GetParent) pVTable[6];
+    auto pfn = (PFN_GetParent) pVTable[6];
 
     // Apply the detour
-    if (o_GetParent != nullptr)
+    if (pfn != nullptr)
     {
-        DetourTransactionBegin();
-        DetourUpdateThread(GetCurrentThread());
-
-        DetourAttach(&(PVOID&) o_GetParent, hkGetParent);
-
-        auto detourResult = DetourTransactionCommit();
+        LONG detourResult = ERROR_INVALID_OPERATION;
+        for (int attempt = 0; attempt < 40; ++attempt)
+        {
+            if (DetourTransactionBegin() != NO_ERROR)
+            {
+                Sleep(1);
+                continue;
+            }
+            DetourUpdateThread(GetCurrentThread());
+            auto target = pfn;
+            DetourAttach(&(PVOID&) target, hkGetParent);
+            detourResult = DetourTransactionCommit();
+            if (detourResult == NO_ERROR)
+            {
+                o_GetParent = target;
+                break;
+            }
+            if (detourResult != ERROR_INVALID_OPERATION)
+                break;
+            Sleep(1);
+        }
         if (detourResult != NO_ERROR)
         {
             LOG_ERROR("Failed to attach GetParent detour: {:X}", detourResult);

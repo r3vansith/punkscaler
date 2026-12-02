@@ -24,6 +24,7 @@
 #include <proxies/XeLL_Proxy.h>
 #include <proxies/NVNGX_Proxy.h>
 #include <proxies/FfxApi_Proxy.h>
+#include <framegen/nvngx/Nvngx_Custom.h>
 
 #include "inputs/FSR2_Dx11.h"
 #include "inputs/FSR2_Dx12.h"
@@ -32,6 +33,7 @@
 #include "inputs/FG/FSR3_Dx12_FG.h"
 #include "inputs/FG/XeFG_Inputs_Dx12.h"
 
+#include <framegen/openfg/OpenFG_Bridge.h>
 #include <dlssnr/amd/AmdBridge.h>
 #include <hooks/Amdxc64_Hooks.h>
 #include <hooks/Dxgi_Hooks.h>
@@ -152,7 +154,7 @@ uint32_t CheckAgilitySDK(HMODULE exe)
     return 0;
 }
 
-UINT customD3D12SDKVersion = 615;
+UINT customD3D12SDKVersion = 621;
 
 static void RunAgilityUpgrade(HMODULE dx12Module)
 {
@@ -1665,9 +1667,32 @@ void CheckMemoryForProxies()
 
     XeSSProxy::InitXeSS();
     XeSSProxy::InitXeSSDx11();
-    XeFGProxy::InitXeFG();
     XeLLProxy::InitXeLL();
-    XeFGInputs::Hook(gameXeFG);
+
+    const auto& state = State::Instance();
+    const auto* cfg = Config::Instance();
+    const auto fgIn = state.activeFgInput;
+    const auto fgOut = state.activeFgOutput;
+    const bool usesCustomBundledXeFG =
+        ((fgIn == FGInput::NvngxFG || fgOut == FGOutput::DLSSG) &&
+         state.activeFgNvngx == FGNvngxReplacement::Custom &&
+         !Nvngx_Custom::FindBundledXeFGPath(state.activeFgNvngxCustomName).empty());
+    const bool wantsOptiXeFG = (fgOut == FGOutput::XeFG) || (fgIn == FGInput::XeFG) || (fgIn == FGInput::ForceXeLL) ||
+                               cfg->ForceXeLL.value_or_default();
+
+    if (usesCustomBundledXeFG && !wantsOptiXeFG)
+    {
+        // Preload the custom NVNGX provider's bundled libxess_fg.dll (v1.3.4.95) cleanly without loading/patching
+        // OptiScaler's root 1.3.1.78 XeFGUnlock/XeFGPacing image over it.
+        Nvngx_Custom::EnsureBundledXeFGLoaded(state.activeFgNvngxCustomName);
+    }
+    else if (wantsOptiXeFG || gameXeFG != nullptr)
+    {
+        XeFGProxy::InitXeFG();
+    }
+
+    if (!(usesCustomBundledXeFG && !wantsOptiXeFG))
+        XeFGInputs::Hook(gameXeFG);
 
     NVNGXProxy::InitNVNGX();
 }
@@ -1907,7 +1932,9 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
         // XeFG and the DLSSG output (OptiScaler's own Streamline; on AMD served by NeuralHub's DLSS-FG) take the final
         // image's optical-flow guides as their input.
         const auto finalImageFgOutput = Config::Instance()->FGOutput.value_or_default();
-        const bool finalImageFgCapable = finalImageFgOutput == FGOutput::XeFG || finalImageFgOutput == FGOutput::DLSSG;
+        const bool finalImageFgCapable =
+            finalImageFgOutput == FGOutput::XeFG || finalImageFgOutput == FGOutput::DLSSG ||
+            (finalImageFgOutput == FGOutput::OpenFG && Config::Instance()->OpenFGFinalImage.value_or_default());
         if (Config::Instance()->DlssNrPresent.value_or_default() && finalImageFgCapable &&
             Config::Instance()->FGInput.value_or_default() == FGInput::NoFG)
         {
@@ -1928,7 +1955,23 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
         }
         State::Instance().activeFgInput = Config::Instance()->FGInput.value_or_default();
         State::Instance().activeFgOutput = Config::Instance()->FGOutput.value_or_default();
+
+        // OpenFG: on the game's DLSS-FG it serves Streamline's DLSS-FG calls as the NGX provider (the game's own
+        // switch and multiplier, Streamline's pacing, MFG), anywhere else it rides on the FSR FG swapchain (2X)
+        const bool openFgOutput = State::Instance().activeFgOutput == FGOutput::OpenFG;
+
+        if (openFgOutput && OpenFG::OnGameDlssg(State::Instance().activeFgInput))
+        {
+            State::Instance().activeFgInput = FGInput::NvngxFG;
+            State::Instance().activeFgOutput = FGOutput::NoFG;
+        }
+        else if (openFgOutput)
+        {
+            State::Instance().activeFgOutput = FGOutput::FSRFG;
+        }
+
         State::Instance().activeFgNvngx = Config::Instance()->FGNvngxReplacement.value_or_default();
+        State::Instance().activeFgNvngxCustomName = Config::Instance()->FGNvngxCustomName.value_or_default();
 
         // Ensure valid FG configuration
         if (State::Instance().activeFgOutput == FGOutput::NoFG && State::Instance().activeFgInput != FGInput::NoFG &&
@@ -1960,6 +2003,12 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
             neuralHubFgReplacement = State::Instance().activeFgNvngx;
             State::Instance().activeFgNvngx = FGNvngxReplacement::None;
         }
+
+        if (openFgOutput && State::Instance().activeFgInput == FGInput::NvngxFG)
+            State::Instance().activeFgNvngx = FGNvngxReplacement::OpenFG;
+
+        State::Instance().openFgActive = (openFgOutput && State::Instance().activeFgOutput == FGOutput::FSRFG) ||
+                                         State::Instance().activeFgNvngx == FGNvngxReplacement::OpenFG;
 
         if (State::Instance().activeFgInput == FGInput::NvngxFG)
             State::Instance().activeFgOutput = FGOutput::NoFG;

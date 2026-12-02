@@ -214,12 +214,25 @@ NVSDK_NGX_Result Nvngx_Combo::D3D12_EvaluateFeature(ID3D12GraphicsCommandList* I
     uint32_t frameCount = 0;
     InParameters->Get("DLSSG.MultiFrameCount", &frameCount);
 
+    uint32_t resetVal = 0;
+    InParameters->Get("DLSSG.Reset", &resetVal);
+
+    const bool useFfx = (frameCount == 1 && frameIndex == 1) || (frameCount == 3 && frameIndex == 2) ||
+                        (frameCount == 5 && frameIndex == 3);
+
+    if (frameIndex <= 1 && resetVal != 0 && !useFfx)
+        InOurHandle->pendingFfxReset = true;
+
     NVSDK_NGX_Result result {};
 
-    if ((frameCount == 1 && frameIndex == 1) || (frameCount == 3 && frameIndex == 2) ||
-        (frameCount == 5 && frameIndex == 3))
+    if (useFfx)
     {
-        // Make the provider think we only want 2x to it generates the middle frame
+        const bool injectReset = InOurHandle->pendingFfxReset && resetVal == 0;
+        if (injectReset)
+            InParameters->Set("DLSSG.Reset", 1);
+        InOurHandle->pendingFfxReset = false;
+
+        // Make the provider think we only want 2x so it generates the middle frame
         InParameters->Set("DLSSG.MultiFrameIndex", 1);
         InParameters->Set("DLSSG.MultiFrameCount", 1);
 
@@ -228,25 +241,29 @@ NVSDK_NGX_Result Nvngx_Combo::D3D12_EvaluateFeature(ID3D12GraphicsCommandList* I
         // Restore
         InParameters->Set("DLSSG.MultiFrameIndex", frameIndex);
         InParameters->Set("DLSSG.MultiFrameCount", frameCount);
+        if (injectReset)
+            InParameters->Set("DLSSG.Reset", resetVal);
     }
     else
     {
         result = artursProvider->D3D12_EvaluateFeature(InCmdList, InOurHandle->artursHandle, InParameters, InCallback);
-    }
 
-    ID3D12Resource* outputReal = nullptr;
-    InParameters->Get("DLSSG.OutputReal", &outputReal);
-    auto outputRealFfx = ffxApiGetResourceDX12(outputReal, FFX_API_RESOURCE_STATE_UNORDERED_ACCESS);
+        // ffxProvider already copies Backbuffer -> OutputReal internally; only copy on artursProvider frames.
+        ID3D12Resource* outputReal = nullptr;
+        InParameters->Get("DLSSG.OutputReal", &outputReal);
 
-    // Copy backbuffer to output real
-    if (outputReal)
-    {
-        ID3D12Resource* backbuffer = nullptr;
-        InParameters->Get("DLSSG.Backbuffer", &backbuffer);
-        auto backbufferFfx = ffxApiGetResourceDX12(backbuffer, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+        if (outputReal)
+        {
+            ID3D12Resource* backbuffer = nullptr;
+            InParameters->Get("DLSSG.Backbuffer", &backbuffer);
 
-        if (backbuffer)
-            CopyTexture(InCmdList, &outputRealFfx, &backbufferFfx);
+            if (backbuffer)
+            {
+                auto outputRealFfx = ffxApiGetResourceDX12(outputReal, FFX_API_RESOURCE_STATE_UNORDERED_ACCESS);
+                auto backbufferFfx = ffxApiGetResourceDX12(backbuffer, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+                CopyTexture(InCmdList, &outputRealFfx, &backbufferFfx);
+            }
+        }
     }
 
     return result;
@@ -281,8 +298,7 @@ NVSDK_NGX_Result Nvngx_Combo::D3D12_PopulateParameters_Impl(NVSDK_NGX_Parameter*
     InParameters->Set("DLSSG.GetCurrentSettingsCallback", &GetCurrentSettingsCallback);
     InParameters->Set("DLSSG.EstimateVRAMCallback", &EstimateVRAMCallback);
 
-    // if (inited) // Query FFX
-    InParameters->Set("DLSSG.MultiFrameCountMax", 1);
+    InParameters->Set("DLSSG.MultiFrameCountMax", getMaxFakeFramesCount());
 
     return NVSDK_NGX_Result_Success;
 }

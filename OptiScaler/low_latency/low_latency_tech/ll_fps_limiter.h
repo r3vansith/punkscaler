@@ -2,8 +2,7 @@
 
 #include "low_latency_tech.h"
 
-// Only limits the FPS in the sleep call (or on the simulation start without sleep calls),
-// doesn't try to lower the latency otherwise
+// Only limits FPS, doesn't actually reduce latency
 class FpsLimiter : public LowLatencyTech
 {
   private:
@@ -18,6 +17,7 @@ class FpsLimiter : public LowLatencyTech
 
   public:
     FpsLimiter() : LowLatencyTech() {}
+    ~FpsLimiter() override { deinit(); }
 
     // From LowLatencyTech
     bool init(IUnknown* pDevice) override { return true; };

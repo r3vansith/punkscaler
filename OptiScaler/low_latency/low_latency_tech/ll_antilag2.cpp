@@ -2,6 +2,9 @@
 #include "ll_antilag2.h"
 #include <nvapi/fakenvapi/log.h>
 #include <hooks/Amdxc64_Hooks.h>
+#include <hooks/Reflex_Hooks.h>
+#include <chrono>
+#include <framegen/openfg/OpenFG_Pacer.h>
 
 inline HRESULT AntiLag2::al2_sleep()
 {
@@ -21,16 +24,116 @@ inline HRESULT AntiLag2::al2_sleep()
     // } else {
     //     max_fps = minimum_interval_us > 0 ? (int) std::round(1000000.0f / minimum_interval_us) : 0;
     // }
-    max_fps = minimum_interval_us > 0 ? (int) std::round(1000000.0f / minimum_interval_us) : 0;
+    bool enabled = is_enabled();
+    if (!enabled && last_fg_interpolated.exchange(false, std::memory_order_relaxed) && dx12_ctx.m_pAntiLagAPI)
+    {
+        AMD::AntiLag2DX12::SetFrameGenFrameType(&dx12_ctx, false);
+    }
+
+    max_fps = (enabled && minimum_interval_us > 0) ? (int) std::round(1000000.0f / minimum_interval_us) : 0;
 
     HRESULT result = {};
 
-    // auto pre_sleep = Util::GetTimestamp();
+    // OpenFG 4X and up: no latency sleep at the start of the game's frame unless asked for (the driver's sleep held the
+    // game ~190 ms every few seconds there, test 15); an fps limit set through it stays
+    enabled = is_enabled();
+    const bool at4X = OpenFG::PacerOwnFrames() >= 3 || OpenFG::PacerOwnRecently() || OpenFG::PacerDynamic() ||
+                      (State::Instance().openFgActive && ReflexHooks::dlssgFrameCountToGenerate() >= 3);
+
+    // OpenFGAntiLagAt4X on: the first two holds over 2.5 real frames (and 40 ms) within 10 s turn the driver's sleep off
+    // at 4X+ for the rest of the session (what test 15/16 saw: ~190 ms every few seconds), said in the log
+    static bool al2At4XGaveUp = false;
+    static std::chrono::steady_clock::time_point lastLongHold {};
+    static std::chrono::steady_clock::time_point holds[5] {};
+    static uint32_t holdNext = 0;
+    const bool wanted4X = Config::Instance()->OpenFGAntiLagAt4X.value_or_default();
+
+    if (enabled && at4X && (!wanted4X || al2At4XGaveUp))
+        enabled = false;
+
+    // for the pacer's frame brake line (one line with the brake, every 5 s)
+    if (is_enabled() && at4X)
+        OpenFG::PacerAntiLagAt4X(al2At4XGaveUp ? 2 : wanted4X ? 1 : 0);
+
+    const auto start = std::chrono::steady_clock::now();
+
+    // with the driver's sleep off at 4X+ OptiScaler's frame brake sleeps here instead (OpenFGFrameBrake, off by default);
+    // with it on the pacer only learns the game sleeps here (no brake at the FFX swapchain's present then)
+    if (is_enabled() && at4X)
+        OpenFG::PacerFrameStart(!enabled);
 
     if (dx12_ctx.m_pAntiLagAPI)
-        result = AMD::AntiLag2DX12::Update(&dx12_ctx, is_enabled(), max_fps);
+        result = AMD::AntiLag2DX12::Update(&dx12_ctx, enabled, max_fps);
     else if (dx11_ctx.m_pAntiLagAPI)
-        result = AMD::AntiLag2DX11::Update(&dx11_ctx, is_enabled(), max_fps);
+        result = AMD::AntiLag2DX11::Update(&dx11_ctx, enabled, max_fps);
+
+    // a long sleep there holds the game's frame: say so
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+
+    const double interval = OpenFG::PacerRealInterval();
+
+    if (enabled && at4X && ms > std::max(40.0, 2.5 * interval))
+    {
+        if (lastLongHold.time_since_epoch().count() != 0 && start - lastLongHold < std::chrono::seconds(10))
+        {
+            al2At4XGaveUp = true;
+            const auto why = std::format("second hold over 2.5 real frames within 10 s ({:.1f} ms, real frame {:.1f} ms)",
+                                         ms, interval);
+            OpenFG::PacerAntiLagAt4X(2, why.c_str());
+            LOG_WARN("Anti-Lag 2: {} at OpenFG 4X+, its sleep stays off at 4X+ for this session", why);
+        }
+
+        lastLongHold = start;
+    }
+    // Shorter holds that still take more than a real frame and a half, again and again (5 within 10 s): the driver's
+    // sleep is not just taking the queue off (at most about one frame), it holds the game. Off the same way.
+    else if (enabled && at4X && interval > 0.0 && ms > 1.5 * interval)
+    {
+        const auto oldest = holds[holdNext % 5];
+        holds[holdNext++ % 5] = start;
+
+        if (oldest.time_since_epoch().count() != 0 && start - oldest < std::chrono::seconds(10))
+        {
+            al2At4XGaveUp = true;
+            const auto why = std::format("5 holds over 1.5 real frames within 10 s (last {:.1f} ms, real frame {:.1f} ms)",
+                                         ms, interval);
+            OpenFG::PacerAntiLagAt4X(2, why.c_str());
+            LOG_WARN("Anti-Lag 2: {} at OpenFG 4X+, its sleep stays off at 4X+ for this session", why);
+        }
+    }
+    static int logged = 0;
+    if (ms > 40.0 && logged < 30)
+    {
+        ++logged;
+        LOG_WARN("Anti-Lag 2 Update held the game thread {:.1f} ms (enabled {}, max fps {}, generated per real {})", ms,
+                 enabled, max_fps, ReflexHooks::dlssgFrameCountToGenerate());
+    }
+
+    // How long the game's frame start waits in Anti-Lag 2, every 5 s while OpenFG runs: the part of the input
+    // latency it takes off (the pacer's "game present -> real shown" starts after it, so it can't show it). For the
+    // OpenFGAntiLagAt4X A/B in game.
+    if (State::Instance().openFgActive)
+    {
+        static auto windowStart = start;
+        static double sum = 0.0, worst = 0.0;
+        static uint32_t calls = 0, sleeping = 0;
+        sum += ms;
+        worst = std::max(worst, ms);
+        ++calls;
+        sleeping += enabled ? 1u : 0u;
+        const double window = std::chrono::duration<double>(std::chrono::steady_clock::now() - windowStart).count();
+
+        if (window >= 5.0)
+        {
+            LOG_INFO("Anti-Lag 2: last {:.1f} s, {} frames, frame start held avg {:.2f} ms max {:.1f}, sleep on in {} "
+                     "(OpenFG {} generated per real, OpenFGAntiLagAt4X {})",
+                     window, calls, sum / calls, worst, sleeping, OpenFG::PacerOwnFrames(),
+                     Config::Instance()->OpenFGAntiLagAt4X.value_or_default());
+            windowStart = std::chrono::steady_clock::now();
+            sum = worst = 0.0;
+            calls = sleeping = 0;
+        }
+    }
 
     // log_event("al2_sleep", "{}", Util::GetTimestamp() - pre_sleep);
 
@@ -42,6 +145,10 @@ inline HRESULT AntiLag2::al2_sleep()
 
 void AntiLag2::set_fg_type(bool interpolated, uint64_t frame_id)
 {
+    if (!dx12_ctx.m_pAntiLagAPI)
+        return;
+
+    last_fg_interpolated.store(interpolated, std::memory_order_relaxed);
     AMD::AntiLag2DX12::SetFrameGenFrameType(&dx12_ctx, interpolated);
 }
 
@@ -113,12 +220,18 @@ void AntiLag2::deinit()
 
     if (dx12_ctx.m_pAntiLagAPI)
     {
+        if (last_fg_interpolated.exchange(false, std::memory_order_relaxed))
+            AMD::AntiLag2DX12::SetFrameGenFrameType(&dx12_ctx, false);
+
         // WAR for AL2 not deiniting properly when it's enabled
         AMD::AntiLag2DX12::Update(&dx12_ctx, false, 0);
 
         if (!AMD::AntiLag2DX12::DeInitialize(&dx12_ctx))
             LOG_INFO("FSR Anti-Lag 2.0 DX12 deinitialized");
     }
+
+    has_previous_frame_id = false;
+    previous_frame_id = 0;
 
     if (dx11_ctx.m_pAntiLagAPI && !AMD::AntiLag2DX11::DeInitialize(&dx11_ctx))
         LOG_INFO("FSR Anti-Lag 2.0 DX11 deinitialized");
@@ -181,7 +294,8 @@ void AntiLag2::set_marker(IUnknown* pDevice, const MarkerParams& marker_params)
         break;
 
     case MarkerType::PRESENT_START:
-        AMD::AntiLag2DX12::MarkEndOfFrameRendering(&dx12_ctx);
+        if (is_enabled() && dx12_ctx.m_pAntiLagAPI)
+            AMD::AntiLag2DX12::MarkEndOfFrameRendering(&dx12_ctx);
         last_present_marker_framecount = State::Instance().frameCount;
         break;
     }
@@ -191,7 +305,12 @@ void AntiLag2::set_async_marker(IUnknown* pCommandQueue, const MarkerParams& mar
 {
     if (marker_params.marker_type == MarkerType::OUT_OF_BAND_PRESENT_START)
     {
-        static uint64_t previous_frame_id = marker_params.frame_id;
+        if (!is_enabled())
+        {
+            if (last_fg_interpolated.exchange(false, std::memory_order_relaxed) && dx12_ctx.m_pAntiLagAPI)
+                AMD::AntiLag2DX12::SetFrameGenFrameType(&dx12_ctx, false);
+            return;
+        }
 
         // A repeated frame id means an interpolated frame only while the game's markers advance it. When frame generation
         // stops, the game's markers can stop with it (DLSSG output's Reflex) and the id freezes: every present was then
@@ -200,9 +319,17 @@ void AntiLag2::set_async_marker(IUnknown* pCommandQueue, const MarkerParams& mar
             last_present_marker_framecount != 0 &&
             State::Instance().frameCount > last_present_marker_framecount + present_marker_stall_threshold;
 
-        set_fg_type(marker_params.interpolated.value_or(previous_frame_id == marker_params.frame_id &&
-                                                        !presentMarkersStalled),
-                    marker_params.frame_id);
+        const bool pacer =
+            OpenFG::PacerOwnFrames() >= 3 || OpenFG::PacerOwnRecently() || OpenFG::MultiplierChangedRecently() ||
+            OpenFG::PacerDynamic();
+        const bool multiFrame = ReflexHooks::dlssgFrameCountToGenerate() > 1 || pacer;
+        const bool repeated = has_previous_frame_id && (previous_frame_id == marker_params.frame_id) && !presentMarkersStalled;
+
+        if (ReflexHooks::dlssgFrameCountToGenerate() >= 3 || pacer)
+            set_fg_type(true, marker_params.frame_id);
+
+        set_fg_type(!multiFrame && marker_params.interpolated.value_or(repeated), marker_params.frame_id);
         previous_frame_id = marker_params.frame_id;
+        has_previous_frame_id = true;
     }
 }

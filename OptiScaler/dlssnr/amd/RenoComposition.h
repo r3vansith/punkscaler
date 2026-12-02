@@ -95,8 +95,9 @@ groupshared float sumFinal[256],sumOriginal[256],maxOriginal[256];groupshared ui
  int2 b0=clamp(int2(floor(pos)),0,last),b1=min(b0+1,last);float2 f=saturate(pos-float2(b0));
  float4 m=blocks[b0]*(1-f.x)*(1-f.y)+blocks[int2(b1.x,b0.y)]*f.x*(1-f.y)+blocks[int2(b0.x,b1.y)]*(1-f.x)*f.y+
   blocks[b1]*f.x*f.y;
- if(m.z>darkGate)return;
- float3 x=max(Composed(id.xy)-clamp(m.x-m.y,0,pedestalCap)*Divisor(),0);
+ float gate=1-smoothstep(darkGate*.35,darkGate,m.z);
+ if(gate<=0)return;
+ float3 x=max(Composed(id.xy)-clamp(m.x-m.y,0,pedestalCap)*Divisor()*gate,0);
  output[id.xy]=float4(Enc(x),result.Load(int3(id.xy,0)).a);}
 )";
 class RenoComposition

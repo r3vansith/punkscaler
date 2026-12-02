@@ -14,6 +14,7 @@
 #include "upscalers/ffx/FFXFeature_Dx12.h"
 #include "upscalers/fsr31/FSRDFeature_Dx12.h"
 #include "upscalers/opennr_rr/OpenNrRrFeature_Dx12.h"
+#include "upscalers/opensr/OpenSrFeature_Dx12.h"
 #include "upscalers/xess/XeSSFeature_Dx12.h"
 #include "FeatureProvider_Dx11.h"
 #include <proxies/FfxApi_Proxy.h>
@@ -74,6 +75,16 @@ bool FeatureProvider_Dx12::GetFeature(Upscaler upscaler, UINT handleId, NVSDK_NG
             break;
         }
 
+    case Upscaler::OpenSr:
+        *feature = std::make_unique<OpenSrFeatureDx12>(handleId, parameters);
+
+        if ((*feature)->ModuleLoaded())
+            break;
+
+        *feature = std::make_unique<FFXFeatureDx12>(handleId, parameters);
+        upscaler = Upscaler::FFX;
+        break;
+
     case Upscaler::OpenNrRr:
         *feature = std::make_unique<OpenNrRrFeatureDx12>(handleId, parameters);
 
@@ -115,11 +126,14 @@ bool FeatureProvider_Dx12::GetFeature(Upscaler upscaler, UINT handleId, NVSDK_NG
         loaded = true; // Assuming the fallback always loads successfully
     }
 
-    // DLSSD is stored in the config as DLSS
-    if (upscaler == Upscaler::DLSSD)
-        upscaler = Upscaler::DLSS;
+    // DLSSD is stored in the config as DLSS; never clobber the SR upscaler config with an RR denoiser.
+    if (upscaler != Upscaler::FSR_RR && upscaler != Upscaler::OpenNrRr)
+    {
+        if (upscaler == Upscaler::DLSSD)
+            upscaler = Upscaler::DLSS;
 
-    cfg.Dx12Upscaler = upscaler;
+        cfg.Dx12Upscaler = upscaler;
+    }
 
     return loaded;
 }
@@ -194,16 +208,25 @@ bool FeatureProvider_Dx12::ChangeFeature(Upscaler upscaler, ID3D12Device* device
             state.newBackend = contextData->featureKey;
         }
     }
-    else if (state.newBackend == Upscaler::OpenNrRr)
+    else if (state.newBackend == Upscaler::OpenNrRr || state.newBackend == Upscaler::FSR_RR ||
+             state.newBackend == Upscaler::DLSSD)
     {
-        // OpenRR is for Ray Reconstruction only. A Super Resolution feature recreated while the config names it
-        // runs FFX; one asked to switch to it keeps what it runs.
+        // Ray Reconstruction denoisers are for Ray Reconstruction features only. A Super Resolution feature
+        // recreated while the config names one runs FFX; one asked to switch to it keeps what it runs.
         if (!recreate)
         {
             state.changeBackend[handleId] = false;
             return false;
         }
 
+        state.newBackend = Upscaler::FFX;
+    }
+    else if (state.newBackend == Upscaler::OpenSr &&
+             (device == nullptr || !OpenSr::Usable(device->GetAdapterLuid())))
+    {
+        // OpenSR picked (or recreated) where it cannot run: FSR instead
+        LOG_INFO("OpenSR not used: {}", OpenSr::Reason());
+        ImGui::InsertNotification({ ImGuiToastType::Warning, 10000, "OpenSR cannot run here, see the log" });
         state.newBackend = Upscaler::FFX;
     }
 
@@ -310,29 +333,49 @@ bool FeatureProvider_Dx12::ChangeFeature(Upscaler upscaler, ID3D12Device* device
         {
             LOG_ERROR("init failed with {0} feature", UpscalerDisplayName(state.newBackend));
 
-            if (state.newBackend == Upscaler::OpenNrRr)
+            if (state.newBackend == Upscaler::OpenSr)
+            {
+                state.newBackend = Upscaler::FFX;
+                ImGui::InsertNotification({ ImGuiToastType::Warning, 10000, "OpenSR did not start, FSR instead (see the log)" });
+            }
+            else if (state.newBackend == Upscaler::OpenNrRr)
             {
                 OpenNrRr::Block("it did not initialise");
                 state.newBackend = FfxApiProxy::IsDenoiserApiImplementedDx12() ? Upscaler::FSR_RR : Upscaler::FSR21;
+                contextData->featureKey = state.newBackend;
                 ImGui::InsertNotification({ ImGuiToastType::Warning, 10000, "OpenRR did not start, see the log" });
             }
-            else if (state.newBackend != Upscaler::DLSSD)
+            else if (state.newBackend == Upscaler::FSR_RR)
+            {
+                state.newBackend = Upscaler::FSR21;
+                contextData->featureKey = Upscaler::FSR21;
+                ImGui::InsertNotification({ ImGuiToastType::Warning, 10000, "FSR-RR failed to init, falling back to FSR 2.1.2" });
+            }
+            else if (state.newBackend == Upscaler::DLSSD)
+            {
+                // Strict acyclic fallback on DLSS-D init failure (never retry DLSSD infinitely)
+                const bool fsrRrReady = IdentifyGpu::getPrimaryGpu().vendorId != VendorId::Nvidia &&
+                                        FfxApiProxy::IsDenoiserApiImplementedDx12();
+                state.newBackend = fsrRrReady ? Upscaler::FSR_RR : Upscaler::FSR21;
+                contextData->featureKey = state.newBackend;
+                ImGui::InsertNotification({ ImGuiToastType::Warning, 10000,
+                                            fsrRrReady ? "DLSS-D failed to init, falling back to FSR-RR"
+                                                       : "DLSS-D failed to init, falling back to FSR 2.1.2" });
+            }
+            else
             {
                 if (cfg.Dx12Upscaler == Upscaler::DLSS)
                 {
                     state.newBackend = Upscaler::XeSS;
+                    contextData->featureKey = Upscaler::XeSS;
                     ImGui::InsertNotification({ ImGuiToastType::Warning, 10000, "Falling back to XeSS" });
                 }
                 else
                 {
                     state.newBackend = Upscaler::FSR21;
+                    contextData->featureKey = Upscaler::FSR21;
                     ImGui::InsertNotification({ ImGuiToastType::Warning, 10000, "Falling back to FSR 2.1.2" });
                 }
-            }
-            else
-            {
-                // Retry DLSSD
-                state.newBackend = Upscaler::DLSSD;
             }
 
             state.changeBackend[handleId] = true;

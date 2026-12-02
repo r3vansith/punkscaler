@@ -15,6 +15,8 @@ bool Checked();
 std::string Reason();
 // A failure this session: OpenRR stays off until the game restarts, so the fallback never returns to it.
 void Block(const std::string& why);
+// Clears session block so the user can retry OpenRR live from the menu.
+void ClearBlock();
 // The running context's state, for the menu. False without one.
 bool Info(OnrRrInfo& info);
 // Whether the game's lists are OptiScaler's split proxies, set up at launch when an NR runtime that splits them or
@@ -47,6 +49,16 @@ std::vector<const char*> NgxTextureKeys();
 std::vector<const char*> NgxScalarKeys();
 // The loaded runtime's release, from its file version. Zero before it loads or without a version resource.
 feature_version RuntimeVersion();
+// Which OpenRR runtime DLL was loaded ("0.1.7plus", "official", or "").
+std::string LoadedVariant();
+// True when the loaded runtime exposes ABI 4/5 D3D12 Direct (Record into game's command list).
+bool HasD3d12Direct();
+// Lock-free D3D12 lifecycle callbacks required by OpenNrRrRuntime_0.1.7plus.dll to release recording slots
+// (safe no-ops when the official 449 KB OpenNrRrRuntime.dll is loaded).
+void NotifyD3d12ListReset(void* cmdList, void* allocator) noexcept;
+void NotifyD3d12AllocatorReset(void* allocator) noexcept;
+void NotifyD3d12ListReleased(void* cmdList) noexcept;
+void NotifyD3d12AllocatorReleased(void* allocator) noexcept;
 } // namespace OpenNrRr
 
 class OpenNrRrFeatureDx12 : public IFeature_Dx12
@@ -81,6 +93,7 @@ class OpenNrRrFeatureDx12 : public IFeature_Dx12
     int _loggedHWDepth = -1;
     int _loggedSwitches = -1;   // the diagnostic switches last logged
     float _loggedMaskScale = 0.0f;
+    uint32_t _consecutiveBusyFrames = 0;
     bool _fellBack = false;
 
     void DropStaleJob();
