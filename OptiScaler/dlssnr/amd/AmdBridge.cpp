@@ -703,7 +703,6 @@ bool EnsureNgxHost(ID3D12Device* device, ID3D12CommandQueue* q, bool wanted)
     const char* build = RuntimeName();
     if (!IsNeuralHubHostBuild(build))
         return false;
-        return false;
     if (!IsAmd(device))
         return false;
     if (hostOnly && !wanted)
