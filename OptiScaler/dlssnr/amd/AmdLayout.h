@@ -234,6 +234,32 @@ struct AmdLayout
     std::uint32_t nrdxStatus = 0;
     std::uint32_t nrdxModelIndex = 0;
     std::uint32_t nrdxModelFlag = 0;
+    // The settings version every option reader caches against (0.9.0: 0xed4248); its own setters bump it after writing
+    // neuralhub.ini, and so does a host that rewrites options there while the game runs.
+    std::uint32_t settingsVersion = 0;
+    // 0.9.0's DLSS-FG multiplier ([FrameGeneration] MultiplierMode / Multiplier) is applied by its wrappers of the game's
+    // slDLSSGSetOptions (fgSetOptions; the original in fgSetOptionsOriginal, fgSetOptionsArmed set) and slDLSSGGetState
+    // (fgGetState, original in fgGetStateOriginal), which it installs through a hook of sl.interposer's
+    // slGetFeatureFunction that host mode never places; the client hands its own calls through them instead.
+    std::uint32_t fgSetOptions = 0;
+    std::uint32_t fgSetOptionsOriginal = 0;
+    std::uint32_t fgSetOptionsArmed = 0;
+    std::uint32_t fgGetState = 0;
+    std::uint32_t fgGetStateOriginal = 0;
+    // The host module's MessageBoxA import: its fatal paths (no NR weights, compute failures) show a modal box, which in
+    // host mode would stop the game behind it; the client points it at a logger instead. 0 = not mapped.
+    std::uint32_t messageBoxIat = 0;
+    // 0.9.0 and later (abi 3): RX 7000 / RX 9000 run every network on the host's D3D12 compute runtime, and the HIP
+    // job builder behind Record is gone. The NR add-on's stage function (nrStage, int(int point, StageContext*))
+    // records the network into the command list of the bundle it is given and hands back its own corrected copy of
+    // the colour in the stage context; the host builds that bundle itself (BundleV3 in AmdPreSr.cpp). model is the
+    // [DLSS-NR] Model int (0 Auto, 1 HT, 2 CC), modelResolve (void(bool)) picks the network the weights come from,
+    // as the add-on's first present does before prepareWeights, and resetHistory is the byte the add-on reads as
+    // "Enabled -> 1: history reset" on its next job. quality is an int on abi 3: 0 Reference, 1 Fast, 2 Superfast."
+    std::uint32_t nrStage = 0;
+    std::uint32_t model = 0;
+    std::uint32_t modelResolve = 0;
+    std::uint32_t resetHistory = 0;
 };
 
 // 0.2.17 pass DLL, SHA256 bc97f3b0...
@@ -879,25 +905,37 @@ inline constexpr AmdLayout kAmd080 {
     .stageDispatch = 0x849e0,
     .fgMultiFrameCountMax = 0x1a04654,
     .swapchainCreated = 0x11f10,
+    .messageBoxIat = 0x19cd830,
 };
 
-// 0.9.0 runtime (SHA 2a45c7cd), public since 2026-11-18. Compressed with Windows LZMS inside NeuralHub_v0.9.0_setup.exe
-// -> neuralhub.exe (raw 0x13c5f30, 13477078 -> 15692800 bytes). RX 7000/9000 run 100% on D3D12 (zero HIP interop):
-// DLSS-NR runs directly via the nrdx D3D12 engine (Model CC / HT), DLSS-SR adds presets K/J, DLSS-RR fixes
-// transparencies, and DLSS-FG adds Preset C (Lite) + up to 6x MFG & Dynamic MFG.
-// Every RVA below is verified by tools/map_neuralhub_090.py --verify.
+// 0.9.0 runtime (SHA 2a45c7cd), public since 2026-11-18. NeuralHub_v0.9.0_setup.exe (NSIS) holds neuralhub.exe, which
+// carries the runtime as a Windows-compression (LZMS) buffer in .rdata (file offset 0x13c5f30, 13,477,078 bytes) and
+// installs it as runtime\v0.9.0\neuralhub_host.dll. Same host-module contract as 0.8.0 (loaded as
+// neuralhub_host.dll, DetourAttachEx and RequestStage neutralised, process init run by the host), but there is no
+// Record, no HIP engine on RDNA3/RDNA4 and no [Compute] Backend: the NR add-on records its network into the given
+// command list through the D3D12 compute runtime, which the host opens on its device (computeOpen). The bundle grew
+// by eight bytes (an upscaler context id at +0x70). Mapped by string anchors and the settings copy (0x13820) against
+// 0.8.0; the NR model CC needs nvngx_dlssnr.dll 310.9.16 or later beside the module.
+// NGX host (DLSS-SR, DLSS-RR, DLSS-FG): GetState (0x61f0, in the host table's slot 0xedca10) reports the seeded device
+// at state+0x10 (0xef09d8), which is all the CreateFeature-once functions (SR 0x270a0, RR 0x48fe0, FG 0x5c410) wait
+// for; they then open their engines themselves (EnsureCompute, the per-unit self-tests, SR's K/J check), so no gate
+// byte is written (writing SR 0xedcf70 / RR 0xede888 first would skip that). SR and RR record into the game's list.
+// On an RX 6000 the compute runtime is HIP: the ExecuteCommandLists detour then calls the function at ngxNotifyChain
+// (0xef09e0, void(UINT count, ID3D12CommandList* const*), set by the HIP open only) after the game's submission.
+// Present stage as in 0.8.0: presentBefore 0x9b40, counter 0xee09d0, dispatch 0x7e210, swapchainCreated 0x9550.
 inline constexpr AmdLayout kAmd090 {
     .name = "0.9.0",
     .size = 15692800,
     .sha256 = Sha256FromHex("2a45c7cd9714af30314997574237547f83d58f3b1f0c9bfcec48331f01b40c53"),
-    .d3dCompileIat = 0,
-    .init = 0,
-    .record = 0,
-    .notify = 0x99d0,
-    .shutdown = 0,
-    .trampoline = 0xedc9b8,
     .device = 0xef0978,
     .queue = 0xef0980,
+    .nativeFailure = 0xedcbea,
+    .depthInverted = 0xedcc30,
+    .explicitDepth = 0xedcc34,
+    .enabled = 0xedcc3c,
+    .temporal = 0xedcc3d,
+    .depthPresent = 0xedcc3e,
+    .tonemap = 0xedcc40,
     .tone = 0xedcc4c,
     .structure = 0xedcc50,
     .skin = 0xedcc54,
@@ -908,12 +946,15 @@ inline constexpr AmdLayout kAmd090 {
     .toneCurve = 0xedcc68,
     .toneLift = 0xedcc6c,
     .useGameExposure = 0xedcc70,
+    .quality = 0xedcc74,
     .abi = 3,
     .processInit = 0x5edd0,
     .onceFlag = 0xee0642,
     .detourAttachEx = 0x1e5ec0,
     .requestStage = 0x8e8f0,
+    .formatEnum = 0x4a00,
     .prepareWeights = 0x16c80,
+    .weightsOnce = 0xedcbe9,
     .passCount = 0xedcce0,
     .passStyle = 0xedcce4,
     .passStructure = 0xedccf0,
@@ -922,15 +963,8 @@ inline constexpr AmdLayout kAmd090 {
     .ngxPublishSlot = 0xedca10,
     .ngxPublishFn = 0x61f0,
     .ngxPresentFlag = 0xef09d8,
-    .ngxGateSrInit = 0xedcf70,
-    .ngxGateSrGpu = 0xedcf71,
-    .ngxGateSrWeights = 0xedcf48,
-    .ngxGateRrInit = 0xede888,
-    .ngxGateRrGpu = 0xede889,
-    .ngxGateRrWeights = 0xede860,
     .nrStageCallback = 0x1fc30,
     .ngxNotifyChain = 0xef09e0,
-    .computeMode = 0,
     .computeOpen = 0xcf960,
     .computeState = 0xef0a38,
     .presentBefore = 0x9b40,
@@ -938,13 +972,17 @@ inline constexpr AmdLayout kAmd090 {
     .stageDispatch = 0x7e210,
     .fgMultiFrameCountMax = 0xedee94,
     .swapchainCreated = 0x9550,
-    .nrdxInit = 0xc670,
-    .nrdxEval = 0xd810,
-    .nrdxShutdown = 0xf370, // vtable +0x10 lifecycle no-op (0xef50 is nrdxPoll(NrdxPollOut*))
-    .nrdxResetHistory = 0xf310,
-    .nrdxStatus = 0xf380,
-    .nrdxModelIndex = 0xedcd2c,
-    .nrdxModelFlag = 0xedcd20,
+    .settingsVersion = 0xed4248,
+    .fgSetOptions = 0x4ce90,
+    .fgSetOptionsOriginal = 0xefd8f8,
+    .fgSetOptionsArmed = 0xedecd2,
+    .fgGetState = 0x4d6d0,
+    .fgGetStateOriginal = 0xefd900,
+    .messageBoxIat = 0xe96878,
+    .nrStage = 0x1e970,
+    .model = 0xedcd28,
+    .modelResolve = 0x14f70,
+    .resetHistory = 0xedcc95,
 };
 
 inline constexpr const AmdLayout* kAmdLayouts[] = { &kAmd0217, &kAmd03,  &kAmd031, &kAmd040, &kAmd041, &kAmd042,

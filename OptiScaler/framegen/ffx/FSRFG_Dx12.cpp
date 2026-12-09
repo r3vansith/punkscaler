@@ -1941,8 +1941,6 @@ void FSRFG_Dx12::CreateObjects(ID3D12Device* InDevice)
     do
     {
         HRESULT result;
-        ID3D12CommandAllocator* allocator = nullptr;
-        ID3D12GraphicsCommandList* cmdList = nullptr;
         ID3D12CommandQueue* cmdQueue = nullptr;
 
         // FG

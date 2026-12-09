@@ -1,6 +1,7 @@
 #include "pch.h"
 #include "ll_antilag2.h"
 #include <nvapi/fakenvapi/log.h>
+#include <Util.h>
 #include <hooks/Amdxc64_Hooks.h>
 #include <hooks/Reflex_Hooks.h>
 #include <chrono>
@@ -36,7 +37,6 @@ inline HRESULT AntiLag2::al2_sleep()
 
     // OpenFG 4X and up: no latency sleep at the start of the game's frame unless asked for (the driver's sleep held the
     // game ~190 ms every few seconds there, test 15); an fps limit set through it stays
-    enabled = is_enabled();
     const bool at4X = OpenFG::PacerOwnFrames() >= 3 || OpenFG::PacerOwnRecently() || OpenFG::PacerDynamic() ||
                       (State::Instance().openFgActive && ReflexHooks::dlssgFrameCountToGenerate() >= 3);
 
@@ -180,6 +180,10 @@ bool AntiLag2::init(IUnknown* pDevice)
             else
             {
                 LOG_INFO("FSR Anti-Lag 2.0 DX12 initialization failed");
+
+                if (Util::IsWine())
+                    LOG_WARN("Anti-Lag 2 under Wine/Proton: Proton's amdxc64 gave no Anti-Lag interface (needs a "
+                             "vkd3d-proton with VK_AMD_anti_lag; PROTON_FSR4_UPGRADE turns it off), LatencyFlex instead");
             }
         }
         else
@@ -319,12 +323,26 @@ void AntiLag2::set_async_marker(IUnknown* pCommandQueue, const MarkerParams& mar
             last_present_marker_framecount != 0 &&
             State::Instance().frameCount > last_present_marker_framecount + present_marker_stall_threshold;
 
+        // Anti-Lag 2's frame generation type knows one interpolated frame between real ones (FSR FG). Under a game's
+        // multi frame DLSS-FG (Streamline repeats the frame id for every generated present) the driver held the presents
+        // about 100 ms each and the game fell to a few frames per second, staying there (Cyberpunk, OpenFG 3X/4X, RX 9070
+        // XT); with more than one generated frame per real one every present goes as a real frame.
+        // While the OpenFG pacer presents (4X+) and for 3 s after (leaving 4X+ for 2X), every present stays real too:
+        // marked interpolated here, after the pacer's own declaration, its presents went into the driver's wait while
+        // Streamline's thread was held on them, ~200 ms on going back to 2X (test 24)
+        // The same for 3 s after any multiplier change (2X -> 3X: the first 3X presents of Streamline's waited the
+        // driver's 200 ms with its pacing thread inside them, test 24 21:35:12 / 21:36:28 / 21:39:54)
         const bool pacer =
             OpenFG::PacerOwnFrames() >= 3 || OpenFG::PacerOwnRecently() || OpenFG::MultiplierChangedRecently() ||
             OpenFG::PacerDynamic();
         const bool multiFrame = ReflexHooks::dlssgFrameCountToGenerate() > 1 || pacer;
-        const bool repeated = has_previous_frame_id && (previous_frame_id == marker_params.frame_id) && !presentMarkersStalled;
+        const bool repeated = previous_frame_id == marker_params.frame_id && !presentMarkersStalled;
 
+        // 4X and up: the driver's Anti-Lag waits inside every Present, up to 200 ms, for the GPU to reach the first work
+        // of one of the last 6 presents (amdxc64, OpenFG FASE10-PACING), unless frame generation was declared within
+        // the last 4 presents and this one is real. 4+ presents per real frame fit 6 presents in under 2 real frames
+        // and it stalled. So each present declares frame generation (an interpolated type, which only arms that
+        // countdown) and then goes as real. 2X / 3X stay as they were.
         if (ReflexHooks::dlssgFrameCountToGenerate() >= 3 || pacer)
             set_fg_type(true, marker_params.frame_id);
 

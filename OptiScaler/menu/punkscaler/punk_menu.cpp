@@ -2943,12 +2943,12 @@ void RenderTabFrameGen(const PunkHud::TelemetryFrame& tel, double nowMs)
         }
     }
 
-    // --- Ajustes OpenFG 0.1.0 ---
+    // --- Ajustes OpenFG 0.1.1 ---
     const bool showOpenFgSettings = state.openFgActive || cfg->FGOutput.value_or_default() == FGOutput::OpenFG ||
                                     cfg->FGNvngxReplacement.value_or_default() == FGNvngxReplacement::OpenFG;
     if (showOpenFgSettings)
     {
-        PunkWidgets::SectionHeader("Ajustes OpenFG 0.1.0");
+        PunkWidgets::SectionHeader("Ajustes OpenFG 0.1.1");
 
         static constexpr const char* kOfgPresets[] = { "C — Lite (Rápido)", "A — Full (Máx. calidad)" };
         int ofgPresetIdx = std::clamp(cfg->OpenFGPreset.value_or_default(), 0, 1);
@@ -3042,14 +3042,16 @@ void RenderTabFrameGen(const PunkHud::TelemetryFrame& tel, double nowMs)
         }
     }
 
-    const bool dmfgSupported = isOptiXeFg || isOptiDlssg || (UsesNvngxOrGameDlssg() && state.dlssgGameDMFGSupported);
-    bool dmfgOn = isOptiXeFg ? cfg->FGXeFGDynamicMFG.value_or_default()
-                             : (UsesNvngxOrGameDlssg() ? cfg->FGDLSSGOverrideForceDMFG.value_or_default()
-                                                       : cfg->FGDLSSGForceDMFG.value_or_default());
+    const bool cfgXeFg = (cfg->FGOutput.value_or_default() == FGOutput::XeFG);
+    const bool dmfgSupported = isOptiXeFg || cfgXeFg || isOptiDlssg || (UsesNvngxOrGameDlssg() && state.dlssgGameDMFGSupported);
+    bool dmfgOn = (isOptiXeFg || cfgXeFg)
+                      ? cfg->FGXeFGDynamicMFG.value_or_default()
+                      : (UsesNvngxOrGameDlssg() ? cfg->FGDLSSGOverrideForceDMFG.value_or_default()
+                                                : cfg->FGDLSSGForceDMFG.value_or_default());
     if (PunkWidgets::ToggleRow("Forzar Dynamic MFG", &dmfgOn, maxGen <= 1 || !dmfgSupported || !fgEnabled,
                                "Ajusta dinámicamente el multiplicador según el FPS objetivo (al apagarlo vuelve a tu multiplicador previo con reinicio limpio)."))
     {
-        if (isOptiXeFg)
+        if (isOptiXeFg || cfgXeFg)
         {
             cfg->FGXeFGDynamicMFG = dmfgOn;
             if (dmfgOn)
@@ -3090,13 +3092,13 @@ void RenderTabFrameGen(const PunkHud::TelemetryFrame& tel, double nowMs)
 
     if (dmfgOn)
     {
-        float targetFps = isXeFg ? cfg->FGXeFGFramerateTargetDMFG.value_or_default()
-                                 : cfg->FGDLSSGFramerateTargetDMFG.value_or_default();
+        float targetFps = (isXeFg || cfgXeFg) ? cfg->FGXeFGFramerateTargetDMFG.value_or_default()
+                                              : cfg->FGDLSSGFramerateTargetDMFG.value_or_default();
         PunkWidgets::PopDimIfCleanView();
         if (PunkWidgets::SliderFloatRow("FPS objetivo DMFG (0 = auto)", &targetFps, 0.0f, 360.0f, 0.0f, "%.0f FPS",
                                         false))
         {
-            if (isXeFg)
+            if (isXeFg || cfgXeFg)
             {
                 cfg->FGXeFGFramerateTargetDMFG = targetFps;
             }
@@ -3109,6 +3111,56 @@ void RenderTabFrameGen(const PunkHud::TelemetryFrame& tel, double nowMs)
                     StreamlineHooks::updateDlssgOptions();
             }
             MarkDirty();
+        }
+
+        // Techo de multiplicador máximo dinámico (2× a 6×)
+        {
+            static constexpr const char* kDmfgMaxLabels[] = { "2×", "3×", "4×", "5×", "6×" };
+            const int maxChoices = std::clamp(maxGen, 1, 5);
+            const int curMaxFf = (isXeFg || cfgXeFg)
+                                     ? cfg->FGXeFGInterpolationCount.value_or_default()
+                                     : cfg->FGDLSSGInterpolationCount.value_or_default();
+            int dmfgMaxIdx = std::clamp(curMaxFf - 1, 0, maxChoices - 1);
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextUnformatted("Multiplicador máx. DMFG");
+            PunkWidgets::ItemTooltip("Techo máximo de generación dinámica (2×–6×) al escalar hacia el FPS objetivo.");
+            SameLineRight(CalcSegmentedWidth(kDmfgMaxLabels, maxChoices));
+            if (PunkWidgets::Segmented("##DmfgMaxMult", &dmfgMaxIdx, kDmfgMaxLabels, maxChoices))
+            {
+                const int newFf = dmfgMaxIdx + 1;
+                if (isXeFg || cfgXeFg)
+                {
+                    cfg->FGXeFGInterpolationCount = newFf;
+                    state.fgChanged = true;
+                }
+                else if (isOptiDlssg)
+                {
+                    cfg->FGDLSSGInterpolationCount = newFf;
+                    state.fgChanged = true;
+                }
+                else
+                {
+                    cfg->FGDLSSGOverrideInterpolationCount = newFf;
+                    StreamlineHooks::updateDlssgOptions();
+                }
+                MarkDirty();
+            }
+        }
+
+        // Aviso de conflicto si hay limitador de FPS activo en OptiScaler
+        const float activeCap = cfg->FramerateLimit.value_or_default();
+        if (activeCap >= 1.0f && (targetFps <= 0.0f || activeCap < targetFps - 1.0f))
+        {
+            ImGui::PushStyleColor(ImGuiCol_Text, pal.statusWarn);
+            ImGui::Text("Aviso: Tope FPS activo (%.0f) puede frenar Dynamic MFG.", activeCap);
+            ImGui::PopStyleColor();
+            ImGui::SameLine(0.0f, 8.0f);
+            if (ImGui::SmallButton("Quitar tope##DmfgCap"))
+            {
+                cfg->FramerateLimit = 0.0f;
+                MarkDirty();
+                PunkWidgets::ShowToast("Tope FPS desactivado para Dynamic MFG");
+            }
         }
         PunkWidgets::PushDimIfCleanView();
     }
@@ -3224,20 +3276,24 @@ void RenderTabFrameGen(const PunkHud::TelemetryFrame& tel, double nowMs)
         }
     }
 
-    // --- Medidor real de coste de Frame Gen (ventana en segundos) ---
+    // --- Medidor real de coste de Frame Gen / Benchmark (ventana en segundos + CSV) ---
+    static constexpr int kDurValues[] = { 3, 5, 30, 60, 120 };
+    static constexpr const char* kDurLabels[] = { "3 s", "5 s", "30 s", "60 s", "120 s" };
     int benchSec = cfg->PunkFgBenchSeconds.value_or_default();
-    int durIdx = (benchSec >= 5) ? 1 : 0;
-    PunkWidgets::SectionHeader("Medidor de coste real de FG (captura por segundos)");
+    int durIdx = 0;
+    for (int i = 0; i < 5; ++i)
+        if (benchSec >= kDurValues[i])
+            durIdx = i;
+    PunkWidgets::SectionHeader("Benchmark SR / FG (avg, 1% / 0.1% Low y CSV)");
 
-    static constexpr const char* kDurLabels[] = { "3 s", "5 s" };
     ImGui::AlignTextToFramePadding();
     ImGui::PushStyleColor(ImGuiCol_Text, pal.textSec);
     ImGui::TextUnformatted("Ventana");
     ImGui::PopStyleColor();
     ImGui::SameLine(0.0f, 8.0f);
-    if (PunkWidgets::Segmented("##BenchDur", &durIdx, kDurLabels, 2))
+    if (PunkWidgets::Segmented("##BenchDur", &durIdx, kDurLabels, 5))
     {
-        benchSec = (durIdx == 1) ? 5 : 3;
+        benchSec = kDurValues[durIdx];
         cfg->PunkFgBenchSeconds = benchSec;
         MarkDirty();
     }
@@ -3264,6 +3320,17 @@ void RenderTabFrameGen(const PunkHud::TelemetryFrame& tel, double nowMs)
     }
     else if (PunkFgBench::BaseResult().valid || PunkFgBench::FgResult().valid)
     {
+        ImGui::SameLine(0.0f, 6.0f);
+        if (ImGui::Button("Exportar CSV"))
+        {
+            const std::string srName = state.currentFeature ? state.currentFeature->Name() : "N/A";
+            const std::string fgName = PunkFgBench::FgResult().valid ? PunkFgBench::FgResult().label : "Sin FG";
+            const std::string saved = PunkFgBench::ExportCsv(srName, fgName);
+            if (!saved.empty())
+                PunkWidgets::ShowToast("CSV guardado en OptiScaler\\benchmarks\\");
+            else
+                PunkWidgets::ShowToast("No se pudo exportar el CSV", true);
+        }
         ImGui::SameLine(0.0f, 6.0f);
         if (ImGui::Button("Limpiar"))
             PunkFgBench::Clear();
@@ -3357,6 +3424,8 @@ void RenderTabFrameGen(const PunkHud::TelemetryFrame& tel, double nowMs)
         row("FPS salida", fmtFps(bRes.valid, bRes.avgFps), fmtFps(fRes.valid, fRes.avgFps), dOut,
             hasCmp ? &pal.statusOk : &pal.textMut);
         row("1% Low", fmtFps(bRes.valid, bRes.onePercentLowFps), fmtFps(fRes.valid, fRes.onePercentLowFps), "—",
+            &pal.textMut);
+        row("0.1% Low", fmtFps(bRes.valid, bRes.pointOnePercentLowFps), fmtFps(fRes.valid, fRes.pointOnePercentLowFps), "—",
             &pal.textMut);
         row("Frametime medio", fmtMs(bRes.valid, bRes.avgFrameMs), fmtMs(fRes.valid, fRes.avgFrameMs), dMs,
             &pal.textSec);

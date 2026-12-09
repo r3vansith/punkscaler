@@ -223,7 +223,6 @@ class State
 
     // Frame Generation
     FGInput activeFgInput = FGInput::NoFG;
-    bool externalFrameGeneration = false; // startup-only: do not switch hook ownership live
     FGOutput activeFgOutput = FGOutput::NoFG;
     // OpenFG generates: in the FSR FG callback (activeFgOutput FSRFG) or as the DLSS-FG provider (activeFgNvngx OpenFG)
     bool openFgActive = false;
@@ -466,6 +465,7 @@ class State
     std::vector<IUnknown*> scBuffers;
     OutputColorSpace outputColorSpace {};
     bool hdrOutputActive = false;
+    bool menuTargetSrgb = false;
 
     std::optional<ApiUpscalerInput> setInputApiName;
     ApiUpscalerInput currentInputApiName;

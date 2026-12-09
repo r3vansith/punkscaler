@@ -855,6 +855,7 @@ void StreamlineHooks::logRRSignalTagDiagnostics(uint32_t renderWidth, uint32_t r
 #include <shaders/reproject/mouseInputs/InputCollection.h>
 
 #include <intrin.h>
+#include <psapi.h>
 #pragma intrinsic(_ReturnAddress)
 
 static std::wstring GetModulePath(HMODULE module)
@@ -865,6 +866,41 @@ static std::wstring GetModulePath(HMODULE module)
     wchar_t buffer[MAX_PATH * 2] {};
     const auto len = GetModuleFileNameW(module, buffer, static_cast<DWORD>(std::size(buffer)));
     return std::wstring(buffer, len);
+}
+
+// Threads holding the loader lock wait for the plugin mutexes (LoadLibraryCheckW of a nested load), so code holding
+// one must not take the loader lock. GetModuleFileNameW and GetProcAddress can (always under Wine), these two don't.
+
+// NT path of the file mapped at address, empty if nothing is mapped there
+static std::wstring GetMappedPath(const void* address)
+{
+    wchar_t buffer[MAX_PATH * 2] {};
+    const auto len = K32GetMappedFileNameW(GetCurrentProcess(), const_cast<void*>(address), buffer,
+                                           static_cast<DWORD>(std::size(buffer)));
+    return std::wstring(buffer, len);
+}
+
+// Reads the export table directly
+static void* FindExport(HMODULE module, const char* name)
+{
+    struct Context
+    {
+        const char* name;
+        void* code;
+    } context { name, nullptr };
+
+    DetourEnumerateExports(module, &context,
+                           [](PVOID ctx, ULONG, LPCSTR exportName, PVOID code) -> BOOL
+                           {
+                               auto c = static_cast<Context*>(ctx);
+                               if (exportName == nullptr || strcmp(exportName, c->name) != 0)
+                                   return TRUE;
+
+                               c->code = code;
+                               return FALSE;
+                           });
+
+    return context.code;
 }
 
 // Plugin may fail (denylist etc.) and leave pluginJSON empty
@@ -1425,6 +1461,9 @@ sl::Result StreamlineHooks::hkslSetTag(const sl::ViewportHandle& viewport, const
 
         const auto typeEnum = (BufferType) tags[i].type;
 
+        if (State::Instance().activeFgInput == FGInput::DLSSG)
+            State::Instance().slFGInputs.reportTagState(tags[i]);
+
         if (tags[i].resource == nullptr || tags[i].resource->native == nullptr)
         {
             LOG_TRACE("Resource of type: {} is null, continuing", magic_enum::enum_name(typeEnum));
@@ -1530,6 +1569,9 @@ sl::Result StreamlineHooks::hkslSetTagForFrame(const sl::FrameToken& frame, cons
         }
 
         const auto typeEnum = (BufferType) resources[i].type;
+
+        if (State::Instance().activeFgInput == FGInput::DLSSG)
+            State::Instance().slFGInputs.reportTagState(resources[i]);
 
         if (resources[i].resource == nullptr || resources[i].resource->native == nullptr)
         {
@@ -2390,6 +2432,17 @@ sl::DLSSGOptions CopyDlssgOptionsSafe(const sl::DLSSGOptions& options)
     return copy;
 }
 } // namespace
+// danielblnc 0.9.0 serving the game's DLSS-FG: its own wrappers apply its multiplier (the game's, fixed or dynamic)
+static decltype(&slDLSSGSetOptions) HostDlssgSetOptions(decltype(&slDLSSGSetOptions) original)
+{
+    auto wrapped = AmdPreSr::NgxHostDlssgSetOptions(reinterpret_cast<void*>(original));
+    return wrapped ? reinterpret_cast<decltype(&slDLSSGSetOptions)>(wrapped) : original;
+}
+static decltype(&slDLSSGGetState) HostDlssgGetState(decltype(&slDLSSGGetState) original)
+{
+    auto wrapped = AmdPreSr::NgxHostDlssgGetState(reinterpret_cast<void*>(original));
+    return wrapped ? reinterpret_cast<decltype(&slDLSSGGetState)>(wrapped) : original;
+}
 
 sl::Result StreamlineHooks::hkslDLSSGSetOptions(const sl::ViewportHandle& viewport, const sl::DLSSGOptions& options)
 {
@@ -2410,6 +2463,7 @@ sl::Result StreamlineHooks::hkslDLSSGSetOptions(const sl::ViewportHandle& viewpo
     }
 
     auto& state = State::Instance();
+    state.slFGInputs.reportGameMode(newOptions.mode);
 
     // Disable game's DLSSG when we are trying to create our own instance of DLSSG. Without an FG input there is no
     // instance of ours, so the game's DLSS-FG stays on (on AMD it runs on NeuralHub's NGX host).
@@ -2666,6 +2720,30 @@ sl::Result StreamlineHooks::hkslDLSSGSetOptions(const sl::ViewportHandle& viewpo
     if (newOptions.mode == sl::DLSSGMode::eOff && newOptions.numFramesToGenerate == 0)
         newOptions.numFramesToGenerate = 1;
 
+    // OpenFG 4X and up: OptiScaler presents and paces them (its pacer), Streamline runs 2X and keeps calling Evaluate
+    // once per real frame with the inputs
+    if (state.activeFgNvngx == FGNvngxReplacement::OpenFG && OpenFG::PacerInstalled())
+    {
+        // Dynamic MFG: Streamline runs 2X and the pacer picks the count per real frame (Streamline's own Dynamic MFG
+        // presented 4X+ itself: ~200 ms stalls, and Anti-Lag 2 went off for the session, test 24)
+        const bool dynamic = newOptions.mode == sl::DLSSGMode::eDynamic;
+        OpenFG::PacerSetDynamic(dynamic, newOptions.numFramesToGenerate, newOptions.dynamicTargetFrameRate);
+
+        if (dynamic)
+        {
+            newOptions.mode = sl::DLSSGMode::eOn;
+            newOptions.numFramesToGenerate = 1;
+        }
+        else
+        {
+            const bool on = newOptions.mode != sl::DLSSGMode::eOff;
+            const uint32_t forwarded = OpenFG::PacerForwardFrames(on ? newOptions.numFramesToGenerate : 0);
+
+            if (on && forwarded != 0)
+                newOptions.numFramesToGenerate = forwarded;
+        }
+    }
+
     state.dlssgLastSetMode = newOptions.mode;
     state.dlssgLastSetFrames = newOptions.mode == sl::DLSSGMode::eOff ? 0 : (int) newOptions.numFramesToGenerate;
     if (newOptions.mode == sl::DLSSGMode::eOff)
@@ -2675,7 +2753,7 @@ sl::Result StreamlineHooks::hkslDLSSGSetOptions(const sl::ViewportHandle& viewpo
         ReflexHooks::setDlssgFrameCount(0);
     }
 
-    const auto result = o_slDLSSGSetOptions(viewport, newOptions);
+    const auto result = HostDlssgSetOptions(o_slDLSSGSetOptions)(viewport, newOptions);
     s_lastForwardedDlssgMode.store(static_cast<int>(newOptions.mode), std::memory_order_relaxed);
     s_lastForwardedDlssgFrames.store(newOptions.numFramesToGenerate, std::memory_order_relaxed);
     static thread_local int loggedMode = -1;
@@ -2709,7 +2787,7 @@ sl::Result StreamlineHooks::hkslDLSSGGetState(const sl::ViewportHandle& viewport
         sl::DLSSGState newState {};
 
         // We might be feeding a newer struct to an older SL but that seems to work just fine for this Get function
-        result = o_slDLSSGGetState(viewport, dynamic_cast<sl::DLSSGState&>(newState), options);
+        result = HostDlssgGetState(o_slDLSSGGetState)(viewport, dynamic_cast<sl::DLSSGState&>(newState), options);
         if (result != sl::Result::eOk)
             return result;
 
@@ -2750,7 +2828,7 @@ sl::Result StreamlineHooks::hkslDLSSGGetState(const sl::ViewportHandle& viewport
     }
     else
     {
-        result = o_slDLSSGGetState(viewport, state, options);
+        result = HostDlssgGetState(o_slDLSSGGetState)(viewport, state, options);
         if (result != sl::Result::eOk)
             return result;
         State::Instance().dlssgGameDMFGSupported = state.bIsDynamicMFGSupported == sl::eTrue;
@@ -3568,14 +3646,44 @@ void StreamlineHooks::unhookInterposer()
         o_logCallback = nullptr;
         o_logCallback_sl1 = nullptr;
         hookedInterposerModule = nullptr;
+        hookedInterposerInit = nullptr;
+        hookedInterposerPath.clear();
     }
+}
+
+// The image and its detours are gone, nothing to detach
+void StreamlineHooks::forgetInterposer()
+{
+    o_slInit = nullptr;
+    o_slInit_sl1 = nullptr;
+    o_slSetTag = nullptr;
+    o_slSetTagForFrame = nullptr;
+    o_slEvaluateFeature = nullptr;
+    o_slSetConstants = nullptr;
+    o_slSetTag_sl1 = nullptr;
+    o_slSetConstants_interposer_sl1 = nullptr;
+    o_slEvaluateFeature_sl1 = nullptr;
+    o_slGetNativeInterface = nullptr;
+    o_slSetD3DDevice = nullptr;
+    o_slGetNewFrameToken = nullptr;
+    o_slIsFeatureSupported = nullptr;
+    o_slIsFeatureLoaded = nullptr;
+    o_slGetFeatureRequirements = nullptr;
+    o_slGetFeatureVersion = nullptr;
+    o_slGetFeatureFunction = nullptr;
+    o_slSetFeatureLoaded = nullptr;
+    o_slAllocateResources = nullptr;
+    o_slFreeResources = nullptr;
+    o_logCallback = nullptr;
+    o_logCallback_sl1 = nullptr;
+    hookedInterposerModule = nullptr;
+    hookedInterposerInit = nullptr;
+    hookedInterposerPath.clear();
 }
 
 // Call it just after sl.interposer's load or if sl.interposer is already loaded
 void StreamlineHooks::hookInterposer(HMODULE slInterposer)
 {
-    if (State::Instance().externalFrameGeneration)
-        return;
     LOG_FUNC();
 
     if (!slInterposer)
@@ -3586,7 +3694,17 @@ void StreamlineHooks::hookInterposer(HMODULE slInterposer)
 
     // Interposer needs this or it might end in an infinite loop calling itself
     if (hookedInterposerModule == slInterposer)
-        return;
+    {
+        // Same path at the same address is the same layout, so the export can be read
+        if (hookedInterposerInit == nullptr || (GetModulePath(slInterposer) == hookedInterposerPath &&
+                                                memcmp(hookedInterposerInit, hookedInterposerPatch, kPatchBytes) == 0))
+        {
+            return;
+        }
+
+        LOG_DEBUG("sl.interposer was reloaded without its unload being seen");
+        forgetInterposer();
+    }
 
     // Looks like when reading DLL version load methods are called
     // To prevent loops disabling checks for sl.interposer.dll
@@ -3805,6 +3923,15 @@ void StreamlineHooks::hookInterposer(HMODULE slInterposer)
         }
     }
 
+    if (o_slInit != nullptr || o_slInit_sl1 != nullptr)
+    {
+        hookedInterposerInit = KernelBaseProxy::GetProcAddress_()(slInterposer, "slInit");
+        hookedInterposerPath = GetModulePath(slInterposer);
+
+        if (hookedInterposerInit != nullptr)
+            memcpy(hookedInterposerPatch, hookedInterposerInit, kPatchBytes);
+    }
+
     State::EnableChecks(owner);
 }
 
@@ -3944,7 +4071,7 @@ bool StreamlineHooks::isSlotAlive(const PluginHookSlot& slot)
     if (slot.module == nullptr || slot.target == nullptr || slot.path.empty())
         return false;
 
-    const auto current = GetModulePath(slot.module);
+    const auto current = GetMappedPath(slot.module);
     if (current.empty() || _wcsicmp(current.c_str(), slot.path.c_str()) != 0)
         return false;
 
@@ -4088,8 +4215,7 @@ void StreamlineHooks::hookPlugin(SlPlugin plugin, HMODULE module)
         }
     }
 
-    auto target =
-        reinterpret_cast<PFN_slGetPluginFunction>(KernelBaseProxy::GetProcAddress_()(module, "slGetPluginFunction"));
+    auto target = reinterpret_cast<PFN_slGetPluginFunction>(FindExport(module, "slGetPluginFunction"));
 
     if (target == nullptr)
     {
@@ -4145,7 +4271,7 @@ void StreamlineHooks::hookPlugin(SlPlugin plugin, HMODULE module)
     slot.target = reinterpret_cast<void*>(target);
     slot.module = module;
     slot.imageSize = imageSize;
-    slot.path = GetModulePath(module);
+    slot.path = GetMappedPath(module);
     memcpy(slot.patchBytes, slot.target, kPatchBytes);
 
     activePluginModule(plugin) = module;
@@ -4175,6 +4301,13 @@ void StreamlineHooks::onModuleFreed(PVOID module)
 {
     if (module == nullptr)
         return;
+
+    // A reload at the same address has to be hooked again
+    if ((HMODULE) module == hookedInterposerModule && GetModulePath(hookedInterposerModule).empty())
+    {
+        LOG_DEBUG("sl.interposer unloaded");
+        forgetInterposer();
+    }
 
     for (size_t p = 0; p < (size_t) SlPlugin::Count; p++)
     {
@@ -4214,10 +4347,6 @@ void StreamlineHooks::unhookDlss()
 
 void StreamlineHooks::hookDlss(HMODULE slDlss)
 {
-    // The external FG owner keeps Streamline to itself
-    if (State::Instance().externalFrameGeneration)
-        return;
-
     LOG_FUNC();
     hookPlugin(SlPlugin::Dlss, slDlss);
 }
@@ -4232,10 +4361,6 @@ void StreamlineHooks::unhookDlssg()
 
 void StreamlineHooks::hookDlssg(HMODULE slDlssg)
 {
-    // The external FG owner keeps Streamline to itself
-    if (State::Instance().externalFrameGeneration)
-        return;
-
     LOG_FUNC();
     hookPlugin(SlPlugin::Dlssg, slDlssg);
 }
@@ -4250,10 +4375,6 @@ void StreamlineHooks::unhookLocalDlssg()
 
 void StreamlineHooks::hookLocalDlssg(HMODULE slDlssg)
 {
-    // The external FG owner keeps Streamline to itself
-    if (State::Instance().externalFrameGeneration)
-        return;
-
     LOG_FUNC();
     hookPlugin(SlPlugin::LocalDlssg, slDlssg);
 }
@@ -4268,10 +4389,6 @@ void StreamlineHooks::unhookReflex()
 
 void StreamlineHooks::hookReflex(HMODULE slReflex)
 {
-    // The external FG owner keeps Streamline to itself
-    if (State::Instance().externalFrameGeneration)
-        return;
-
     LOG_FUNC();
     hookPlugin(SlPlugin::Reflex, slReflex);
 }
@@ -4286,10 +4403,6 @@ void StreamlineHooks::unhookPcl()
 
 void StreamlineHooks::hookPcl(HMODULE slPcl)
 {
-    // The external FG owner keeps Streamline to itself
-    if (State::Instance().externalFrameGeneration)
-        return;
-
     LOG_FUNC();
     hookPlugin(SlPlugin::Pcl, slPcl);
 }
@@ -4307,10 +4420,6 @@ void StreamlineHooks::unhookCommon()
 
 void StreamlineHooks::hookCommon(HMODULE slCommon)
 {
-    // The external FG owner keeps Streamline to itself
-    if (State::Instance().externalFrameGeneration)
-        return;
-
     LOG_FUNC();
     hookPlugin(SlPlugin::Common, slCommon);
 }

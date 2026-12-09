@@ -312,6 +312,9 @@ class Config
     CustomOptional<bool> DlssNrEnabled { false };
     // Run AMD NR (danielblnc) on the final D3D11, D3D12 or Vulkan swapchain image when the game has no upscaler.
     CustomOptional<bool> DlssNrPresent { false };
+    // mochizuki before or after SR on D3D12, with NR on when the game starts: its network is built at the first Present,
+    // before the game sizes its texture streaming to the VRAM left, instead of at the first upscaled frame.
+    CustomOptional<bool> DlssNrReserveAtStart { false };
     // Run the NR pass on the upscaler's colour input, at render resolution, immediately before SR.
     // Off preserves the v0.2.0 post-upscale placement.
     CustomOptional<bool> DlssNrRunBeforeSr { false };
@@ -433,6 +436,12 @@ class Config
     CustomOptional<std::string> NeuralHubFgPreset { "Auto" };
     // NeuralHubSrModel: "Auto" (picks K/M/L per mode like NVIDIA), "K", "J", "M", "L".
     CustomOptional<std::string> NeuralHubSrModel { "Auto" };
+    // danielblnc 0.9.0's DLSS-FG, written to the host's neuralhub.ini and read by the host while the game runs.
+    // Multiplier: Game (the game's own choice), 2x to 6x (fixed) or Dynamic (the largest that fits the display's refresh
+    // rate). Preset: Auto (what the game asks for), A, B or C (Lite). Quality: Fast or Reference.
+    CustomOptional<std::string> HostFgMultiplier { "Game" };
+    CustomOptional<std::string> HostFgPreset { "Auto" };
+    CustomOptional<std::string> HostFgQuality { "Fast" };
     // lmxxf diagnostics: original/copy-current/staging-current/staging-previous,
     // proxy-original/split-original (NO NR). off requires a same-frame boundary. Restart to change.
     CustomOptional<std::string> LmxxfDiagnostic { "off" };
@@ -513,10 +522,15 @@ class Config
     // The 310.8 model instead of 310.9's new one, which runs when dlssnr-amd\dlssnr-small.bin is there; int4 mixed
     // implies it. A change rebuilds the network (LMXXF_NR_FRAME_FLAG_ORIGINAL_MODEL).
     CustomOptional<bool> MochizukiOriginalModel { false };
-    // With ACO on an RX 9000, on the new model: upstream's CC_SMALL_FP8_EXPERIMENTAL, that model made faster (ReLU, fixed
-    // attention on three decoder layers, its changed weights fitted). The picture differs somewhat. A change rebuilds the
-    // network like int4 mixed (LMXXF_NR_FRAME_FLAG_EXPERIMENTAL).
+    // With ACO on an RX 9000, on the new model: upstream's CC_SMALL_FP8_OPTIMIZED (CC_SMALL_FP8_EXPERIMENTAL until
+    // upstream 0.1.0), that model made faster (ReLU, fixed attention on three decoder layers, its changed weights
+    // fitted). The picture differs somewhat. A change rebuilds the network like int4 mixed
+    // (LMXXF_NR_FRAME_FLAG_EXPERIMENTAL).
     CustomOptional<bool> MochizukiExperimental { false };
+    // Its level ([CC_SMALL_FP8_OPTIMIZED] Layers): 0 Quality (the default, as upstream's), 2 Performance (fixed attention
+    // on the pre block, pooled ViT keys at 4K-class frames), 3 Ultra Performance (Performance with the ViT's int4
+    // layers); 1 Balanced runs Quality. The words are read too. A change rebuilds.
+    CustomOptional<uint32_t> MochizukiSmallOptimizedLayers { 0 };
     // Where mochizuki runs in a native D3D12 game with an upscaler, as upstream's Placement: before (the upscaler's
     // input), after (its output, or Ray Reconstruction's) or present (the finished picture on the back buffer). Anything
     // else is before. Taken at the game's start. See Backend::MochizukiPlacementNow.
@@ -563,6 +577,9 @@ class Config
     CustomOptional<bool> MochizukiNoiseEveryFrame { false };
     // Natural and Cinematic graded after the network, as NVIDIA's DLL does (upstream 0.0.7); off gives the earlier picture.
     CustomOptional<bool> MochizukiStyleGrade { true };
+    // The grade in closed form (upstream 0.1.0's [Network] Style Grade Acceleration), off the table form as before; the
+    // same grade but for float rounding. RX 9000 only; elsewhere the table form runs.
+    CustomOptional<bool> MochizukiStyleGradeAcceleration { true };
     // The temporal history's precision: 16 (RGBA16F, as NVIDIA's DLL and upstream 0.0.8.2) or 32 (RGBA32F, as before).
     CustomOptional<uint32_t> MochizukiHistoryPrecision { 16 };
     // Preprocess's change taken back through the curve's bounded inverse (upstream 0.0.8.1); off, as a ratio.
@@ -999,6 +1016,8 @@ class Config
     CustomOptional<int> ShortcutKey { VK_INSERT };
     CustomOptional<bool> ExtendedLimits { false };
     CustomOptional<bool> ShowFps { false };
+    // The short "On" / "Off" notice when the Neural Rendering key toggles NR.
+    CustomOptional<bool> NrToggleNotice { true };
     /// 0 Top Left, 1 Top Right, 2 Bottom Left, 3 Bottom Right
     CustomOptional<FpsOverlayPos> FpsOverlayPosition { FpsOverlayPos_TopLeft };
     /// 0 Only FPS, 1 +Avg FPS & Upscaler info 2 +Frame Time,
@@ -1009,6 +1028,9 @@ class Config
     CustomOptional<int> FpsCycleShortcutKey { VK_NEXT };
     CustomOptional<bool> FpsOverlayHorizontal { false };
     CustomOptional<bool> FpsOverlayShowRatio { false };
+    CustomOptional<bool> FpsOverlayGpu { false };
+    CustomOptional<bool> FpsOverlayCpu { false };
+    CustomOptional<bool> FpsOverlayRam { false };
     CustomOptional<float> FpsOverlayAlpha { 0.4f };
     CustomOptional<float, NoDefault> FpsScale; // No value means same as MenuScale
     CustomOptional<bool> UseHQFont { true };
@@ -1042,7 +1064,7 @@ class Config
     // Hooks
     CustomOptional<bool> HookOriginalNvngxOnly { false };
     CustomOptional<bool> EarlyHooking { false };
-    CustomOptional<bool, SoftDefault> UseNtdllHooks { true };
+    CustomOptional<bool, SoftDefault> UseNtdllHooks { false };
 
     // Upscale Ratio Override
     CustomOptional<bool> UpscaleRatioOverrideEnabled { false };
@@ -1156,6 +1178,9 @@ class Config
     CustomOptional<std::string> OpenNrRrMode { "new" };
     // experimental: part of the New/Fast network in FP8, flipped live from the menu; Legacy ignores it
     CustomOptional<bool> OpenNrRrFp8 { false };
+    // aco (the ACO set with its offline records, when there; the runtime keeps LLPC on Vulkan) or llpc (the kernels of
+    // OpenRR 0.1.7); read when the runtime is created
+    CustomOptional<std::string> OpenNrRrCompiler { "aco" };
     // what runs the network: auto (D3D12 in the game's own command list when the runtime's check passes, otherwise
     // Vulkan), d3d12 or vulkan; read when the runtime is created
     CustomOptional<std::string> OpenNrRrBackend { "auto" };
@@ -1181,6 +1206,11 @@ class Config
     CustomOptional<bool> OpenNrRrUseDepthOfFieldGuide { true };
     CustomOptional<bool> OpenNrRrUseReflectionMotionVectors { true };
     CustomOptional<bool> OpenNrRrUseLayerOpacityAndMotion { true };
+    // diagnostics: the runtime's frame capture (Ctrl+Shift+F9 records CaptureFrames frames into CaptureDir\clip_NNNN,
+    // auto = %LOCALAPPDATA%\OpenRR\captures\<exe>). Off while CaptureDir is unset; read when the runtime loads
+    CustomOptional<std::string> OpenNrRrCaptureDir { "" };
+    CustomOptional<int> OpenNrRrCaptureFrames { 16 };
+    CustomOptional<int> OpenNrRrCaptureRef { 1 };
 
     // OpenSR: DLSS Super Resolution (presets K, L, M) on AMD (OpenSrRuntime.dll), D3D12, RDNA4. Off by default: when on, a DLSS
     // SR request runs it where the runtime takes the GPU and an nvngx_dlss.dll it knows, FSR otherwise
@@ -1404,7 +1434,6 @@ class Config
 
     // Frame Generation
     CustomOptional<FGInput> FGInput { FGInput::NoFG };
-    CustomOptional<bool> ExternalFrameGeneration { false };
     CustomOptional<FGOutput> FGOutput { FGOutput::NoFG };
     CustomOptional<FGNvngxReplacement> FGNvngxReplacement { FGNvngxReplacement::Nukems };
     CustomOptional<bool> FGDrawUIOverFG { false };
@@ -1488,6 +1517,9 @@ class Config
     // OpenFG with final-image NR in a Vulkan game (OpenFGFinalImage too): a D3D12 child window over the game's, its
     // frames presented and paced by the OpenFG pacer (2X..6X with OpenFGMultiplier)
     CustomOptional<bool> OpenFGVulkanFinalImage { false };
+    // OpenFG on the game's own Vulkan swapchain without an upscaler: FSR FG's swapchain from the game's
+    // vkCreateSwapchainKHR, fed by Vulkan optical-flow guides; wins over OpenFGVulkanFinalImage
+    CustomOptional<bool> OpenFGVulkanNative { false };
     CustomOptional<bool> FGUseMutexForSwapchain { true };
     CustomOptional<bool> FGMakeMVCopy { true };
     CustomOptional<bool> FGMakeDepthCopy { true };

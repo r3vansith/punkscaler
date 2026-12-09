@@ -1547,6 +1547,7 @@ void InputCommon::update()
         {
             // Under multi frame DLSSG every present goes to AntiLag 2 as a real frame (ll_antilag2.cpp), so its limit
             // already holds each present: multiplied by the count it held every present for a whole real frame
+            // (Cyberpunk OpenFG 3X and up stuck at ~30 presented fps, each present 31 ms)
         }
         else if (state.dlssgDetectedInterpolationCount > 0)
         {

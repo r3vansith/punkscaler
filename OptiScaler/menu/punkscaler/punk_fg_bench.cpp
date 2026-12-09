@@ -3,7 +3,13 @@
 
 #include <algorithm>
 #include <cmath>
+#include <ctime>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <sstream>
 #include <vector>
+#include <Util.h>
 
 namespace
 {
@@ -32,16 +38,19 @@ PunkFgBench::CaptureResult Finalize(const std::vector<double>& samples, double d
     if (avgMs <= 0.01)
         return r;
 
-    // 1% low = 99th percentile worst frametime
+    // 1% low = 99th percentile worst frametime, 0.1% low = 99.9th percentile
     std::vector<double> sorted = samples;
     std::sort(sorted.begin(), sorted.end());
     const size_t idx99 = (std::min)(sorted.size() - 1, static_cast<size_t>(sorted.size() * 0.99));
+    const size_t idx999 = (std::min)(sorted.size() - 1, static_cast<size_t>(sorted.size() * 0.999));
     const double p99Ms = (std::max)(0.01, sorted[idx99]);
+    const double p999Ms = (std::max)(0.01, sorted[idx999]);
 
     r.valid = true;
     r.avgFrameMs = avgMs;
     r.avgFps = 1000.0 / avgMs;
     r.onePercentLowFps = 1000.0 / p99Ms;
+    r.pointOnePercentLowFps = 1000.0 / p999Ms;
     r.multiplier = (std::max)(1, mult);
     r.baseFpsEst = r.avgFps / static_cast<double>(r.multiplier);
     r.sampleCount = static_cast<int>(samples.size());
@@ -85,9 +94,9 @@ void StartBaseCapture(double nowMs, int durationSeconds)
 {
     g_phase = CapturePhase::CapturingBase;
     g_startMs = nowMs;
-    g_durationMs = static_cast<double>(std::clamp(durationSeconds, 2, 15)) * 1000.0;
+    g_durationMs = static_cast<double>(std::clamp(durationSeconds, 2, 120)) * 1000.0;
     g_samplesMs.clear();
-    g_samplesMs.reserve(2048);
+    g_samplesMs.reserve(static_cast<size_t>(std::clamp(durationSeconds, 2, 120)) * 240);
     g_captureMult = 1;
     g_captureLabel = "Sin FG";
 }
@@ -96,9 +105,9 @@ void StartFgCapture(double nowMs, int durationSeconds)
 {
     g_phase = CapturePhase::CapturingFg;
     g_startMs = nowMs;
-    g_durationMs = static_cast<double>(std::clamp(durationSeconds, 2, 15)) * 1000.0;
+    g_durationMs = static_cast<double>(std::clamp(durationSeconds, 2, 120)) * 1000.0;
     g_samplesMs.clear();
-    g_samplesMs.reserve(2048);
+    g_samplesMs.reserve(static_cast<size_t>(std::clamp(durationSeconds, 2, 120)) * 240);
     g_captureMult = 2;
     g_captureLabel = "FG";
 }
@@ -150,5 +159,44 @@ double PassCostMs()
     if (!HasComparison() || g_fg.baseFpsEst <= 0.01 || g_base.avgFps <= 0.01)
         return 0.0;
     return (1000.0 / g_fg.baseFpsEst) - (1000.0 / g_base.avgFps);
+}
+
+std::string ExportCsv(const std::string& upscalerLabel, const std::string& fgLabel)
+{
+    if (!g_base.valid && !g_fg.valid)
+        return {};
+
+    std::error_code ec;
+    const auto outDir = Util::DllPath().parent_path() / L"OptiScaler" / L"benchmarks";
+    std::filesystem::create_directories(outDir, ec);
+
+    std::time_t now = std::time(nullptr);
+    std::tm tmBuf {};
+    localtime_s(&tmBuf, &now);
+    char stamp[32] {};
+    std::strftime(stamp, sizeof(stamp), "%Y%m%d_%H%M%S", &tmBuf);
+
+    const std::string fileName = std::string("punkscaler_bench_") + stamp + ".csv";
+    const auto fullPath = outDir / fileName;
+
+    std::ofstream ofs(fullPath, std::ios::out | std::ios::trunc);
+    if (!ofs.is_open())
+        return {};
+
+    ofs << "phase,upscaler,fg_mode,label,duration_s,samples,avg_fps,low_1pct_fps,low_0_1pct_fps,avg_frame_ms,multiplier,base_fps_est\n";
+    ofs << std::fixed << std::setprecision(2);
+    auto writeRow = [&](const char* phaseName, const CaptureResult& r)
+    {
+        if (!r.valid)
+            return;
+        ofs << phaseName << ",\"" << upscalerLabel << "\",\"" << fgLabel << "\",\"" << r.label << "\","
+            << r.durationSec << "," << r.sampleCount << "," << r.avgFps << "," << r.onePercentLowFps << ","
+            << r.pointOnePercentLowFps << "," << r.avgFrameMs << "," << r.multiplier << "," << r.baseFpsEst << "\n";
+    };
+    writeRow("base", g_base);
+    writeRow("fg", g_fg);
+    ofs.close();
+
+    return fullPath.string();
 }
 } // namespace PunkFgBench

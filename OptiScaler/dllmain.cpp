@@ -127,7 +127,8 @@ static bool IsRunningOnWine()
 
     if (pWineGetVersion)
     {
-        LOG_INFO("Running on Wine {0}!", pWineGetVersion());
+        const char* build = Util::WineBuildId();
+        LOG_INFO("Running under Wine/Proton {} (build {})", pWineGetVersion(), build ? build : "unknown");
         return true;
     }
 
@@ -1443,6 +1444,9 @@ static void printQuirks(flag_set<GameQuirk>& quirks)
     if (quirks & GameQuirk::MochizukiPreprocessOn)
         stringQuirks.push_back("mochizuki's pre-process on by default");
 
+    if (quirks & GameQuirk::ExtendedSearch)
+        stringQuirks.push_back("Extended DLL search");
+
     state->detectedQuirks.append_range(stringQuirks);
     for (auto& stringQuirk : stringQuirks)
         spdlog::info("Quirk: {}", stringQuirk);
@@ -1912,23 +1916,6 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
         Config::Instance()->CheckForUpdate.set_volatile_value(false);
 #endif
 
-        // Initial state of FG
-        State::Instance().externalFrameGeneration = Config::Instance()->ExternalFrameGeneration.value_or_default();
-        if (State::Instance().externalFrameGeneration)
-        {
-            // Only runtime overrides: preserve the user's OptiFG configuration for the next
-            // startup with External=false. Do not load a second FG provider or change Reflex.
-            auto* cfg = Config::Instance();
-            cfg->FGInput.set_volatile_value(FGInput::NoFG);
-            cfg->FGOutput.set_volatile_value(FGOutput::NoFG);
-            cfg->FGNvngxReplacement.set_volatile_value(FGNvngxReplacement::None);
-            cfg->FGEnabled.set_volatile_value(false);
-            cfg->ForceXeLL.set_volatile_value(false);
-            cfg->UseFakenvapi.set_volatile_value(false);
-            cfg->FN_ForceReflex.set_volatile_value(ForceReflex::InGame);
-            LOG_INFO("External frame generation: leaving Streamline/Reflex and MFG control to the game or unlocker; "
-                     "NR/SR remain available");
-        }
         // XeFG and the DLSSG output (OptiScaler's own Streamline; on AMD served by NeuralHub's DLSS-FG) take the final
         // image's optical-flow guides as their input.
         const auto finalImageFgOutput = Config::Instance()->FGOutput.value_or_default();

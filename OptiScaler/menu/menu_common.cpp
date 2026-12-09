@@ -10,9 +10,11 @@
 
 #include <dlssnr/DlssNr.h>
 #include <dlssnr/amd/AmdBridge.h>
+#include <dlssnr/amd/AmdPreSr.h>
 #include <dlssnr/amd/ChildFgSettings.h>
 #include <dlssnr/backend/Selector.h>
 #include "PresentRateMeter.h"
+#include "HwMonitor.h"
 #include <inputs/FG/XeFG_Inputs_Dx12.h>
 
 #include "input/input_system.h"
@@ -1513,6 +1515,10 @@ static UiTargetMode getUiTargetMode()
         return UiTargetMode::SDR;
     }
 
+    // sRGB target encodes on write, colors need to be linear
+    if (state.menuTargetSrgb)
+        return UiTargetMode::LinearHDR;
+
     const auto& output = state.outputColorSpace;
 
     // If SetColorSpace1 has not provided a known/valid color space,
@@ -2259,10 +2265,13 @@ void MenuCommon::HandleMenuShortcuts(RenderMenuContext& ctx)
             LOG_DEBUG("Neural Rendering toggle key pressed, setting DlssNrEnabled to {}",
                       config->DlssNrEnabled.value_or_default());
 
-            ImGuiToast toast { ImGuiToastType::Info, 2000 };
-            toast.setTitle("DLSS Neural Rendering");
-            toast.setContent(config->DlssNrEnabled.value_or_default() ? "On" : "Off");
-            ImGui::InsertNotification(toast);
+            if (config->NrToggleNotice.value_or_default())
+            {
+                ImGuiToast toast { ImGuiToastType::Info, 2000 };
+                toast.setTitle("DLSS Neural Rendering");
+                toast.setContent(config->DlssNrEnabled.value_or_default() ? "On" : "Off");
+                ImGui::InsertNotification(toast);
+            }
         }
 
         // The stall watch switched NR off: say so once, since the menu may be closed.
@@ -2598,7 +2607,7 @@ void MenuCommon::UpdateFrameTimeAverages(RenderMenuContext& ctx)
         }
         frameTimesCalculated = true;
 
-        // Vulkan FG output timing is already averaged across the last 125 ms.
+        // Vulkan FG output timing is already averaged across the last 500 ms.
         // Use it directly for the current FPS readout; preserve the shared
         // history for the separately labelled average and frame-time graph.
         if (ctx.fgOutputFrameTimeMs > 0.0)
@@ -2941,7 +2950,9 @@ void MenuCommon::RenderPerformanceOverlay(RenderMenuContext& ctx)
             }
             else if (activeNvngxFg == FGNvngxReplacement::OpenFG)
             {
-                fgText = formatFg("OpenFG", Nvngx_FG::getMaxFakeFramesCount());
+                fgText = fakeFramesCount > 0 && !Nvngx_OpenFG::Generating()
+                             ? std::string(" (OpenFG not running)")
+                             : formatFg("OpenFG", Nvngx_FG::getMaxFakeFramesCount());
             }
             else if (state.GameDlssgBlocksOwnFG())
             {
@@ -2997,6 +3008,9 @@ void MenuCommon::RenderPerformanceOverlay(RenderMenuContext& ctx)
                 if (activeNvngxFg == FGNvngxReplacement::OpenFG && Nvngx_OpenFG::RealFps() > 0.0f)
                     baseFps = Nvngx_OpenFG::RealFps();
 
+                shownFps = (float) frameRate;
+                shownBaseFps = (float) baseFps;
+
                 switch (overlayType)
                 {
                 case FpsOverlay_JustFPS:
@@ -3015,7 +3029,9 @@ void MenuCommon::RenderPerformanceOverlay(RenderMenuContext& ctx)
             else if (childGenerated > 0)
             {
                 const float measured = AmdPresentExperimental::childFgOutputFps;
-                const double shownFps = measured > 0 ? measured : frameRate * (childGenerated + 1);
+                const double childFps = measured > 0 ? measured : frameRate * (childGenerated + 1);
+                shownFps = (float) childFps;
+                shownBaseFps = (float) frameRate;
 
                 switch (overlayType)
                 {
@@ -3035,6 +3051,8 @@ void MenuCommon::RenderPerformanceOverlay(RenderMenuContext& ctx)
             }
             else
             {
+                shownFps = shownBaseFps = (float) frameRate;
+
                 switch (overlayType)
                 {
                 case FpsOverlay_JustFPS:
@@ -3122,6 +3140,11 @@ void MenuCommon::RenderPerformanceOverlay(RenderMenuContext& ctx)
 
                 lines.push_back(std::move(line));
             }
+
+            for (auto& text : HwMonitor::Lines(config->FpsOverlayGpu.value_or_default(),
+                                               config->FpsOverlayCpu.value_or_default(),
+                                               config->FpsOverlayRam.value_or_default()))
+                lines.push_back({ std::move(text) });
 
             const bool horizontal = config->FpsOverlayHorizontal.value_or_default();
 
@@ -3592,7 +3615,7 @@ void MenuCommon::RenderOpenRrModeCombo(RenderMenuContext& ctx)
     const std::string modeNow = config->OpenNrRrMode.value_or_default();
     int mode = modeNow == "legacy" ? 2 : modeNow == "fast" ? 1 : 0;
     if (ImGui::Combo("Mode", &mode, modes, 3))
-        config->OpenNrRrMode = mode == 2 ? "legacy" : mode == 1 ? "fast" : "new";
+        OpenNrRr::SetMode(mode == 2 ? "legacy" : mode == 1 ? "fast" : "new");
     if (fastState < 0)
         ImGui::EndDisabled();
     ShowTooltip(fastState < 0 ? "This OpenRR runtime does not have the New mode."
@@ -3610,24 +3633,55 @@ void MenuCommon::RenderOpenRrModeCombo(RenderMenuContext& ctx)
         ImGui::TextDisabled(fastState == 2 ? "building..." : "not available");
     }
 
-    // FP8 rides on the New/Fast kernels; Legacy has nothing for it to change (left checked there, it can still be cleared)
+    // FP8 rides on the New/Fast kernels; Legacy has nothing for it to change (left checked there, it can still be cleared).
+    // The ACO set's New/Fast kernels are FP8 already: the box only switches the LLPC set's
     const int fp8State = OpenNrRr::Fp8State();
-    const bool fp8Off = fastState < 0 || fp8State < 0 || (mode == 2 && !config->OpenNrRrFp8.value_or_default());
+    OnrRrInfo running {};
+    const bool acoRuns = OpenNrRr::Info(running) ? running.compiler != 0 : OpenNrRr::CompilerIsAco();
+    const bool fp8Off = fastState < 0 || fp8State < 0 || acoRuns ||
+                        (mode == 2 && !config->OpenNrRrFp8.value_or_default());
     if (fp8Off)
         ImGui::BeginDisabled();
     ConfigCheckbox("FP8 (experimental)", config->OpenNrRrFp8);
     if (fp8Off)
         ImGui::EndDisabled();
     ShowTooltip(fp8State < 0 ? "This OpenRR runtime does not have FP8."
+                : acoRuns    ? "The ACO kernels run New and Fast in FP8 already, so this box changes nothing\n"
+                               "with them (the same frames, measured). It switches the FP8 kernels of LLPC."
                              : "Runs part of the New/Fast network in FP8. Faster in some scenes; very bright\n"
                                "points (sparks, small lights) may look different. Only with New or Fast.\n"
                                "Flips live; the first time, its kernels are built in the background.\n"
                                "Experimental, off by default.");
-    if (fp8State >= 2 && fp8State <= 4)
+    if (acoRuns && fp8State >= 0)
+    {
+        ImGui::SameLine();
+        ImGui::TextDisabled("always on with ACO (New/Fast)");
+    }
+    else if (fp8State >= 2 && fp8State <= 4)
     {
         ImGui::SameLine();
         ImGui::TextDisabled(fp8State == 2 ? "building..." : fp8State == 3 ? "not available" : "only New/Fast");
     }
+
+    // the kernel set is picked when the runtime is created: a change recreates this feature, as OpenSR's preset does
+    const std::string& acoMissing = OpenNrRr::AcoMissing();
+    if (!acoMissing.empty())
+        ImGui::BeginDisabled();
+    const char* compilers[] = { "LLPC", "ACO" };
+    int compiler = OpenNrRr::CompilerIsAco() ? 1 : 0;
+    if (ImGui::Combo("Compiler", &compiler, compilers, 2) && (compiler == 1) != OpenNrRr::CompilerIsAco())
+        OpenNrRr::SetCompiler(uint32_t(compiler), ctx.currentFeature->Handle()->Id);
+    if (!acoMissing.empty())
+        ImGui::EndDisabled();
+    ShowTooltip(!acoMissing.empty() ? (MenuLocale::Text("ACO not available: ") + acoMissing + ".").c_str()
+                                    : "ACO (default): TheAutomatic's kernel set with its offline ACO records. On a\n"
+                                      "synthetic test its New mode is closer to an RTX 50 card's output, LLPC's to an\n"
+                                      "RTX 30's, and New and Fast cost about 10% less GPU time. Legacy runs the LLPC\n"
+                                      "kernels with either choice (the same image, and faster there).\n"
+                                      "LLPC: the kernels of OpenRR 0.1.7, compiled by the driver. Vulkan games run LLPC.\n"
+                                      "Switching recreates OpenRR: a short hitch, the kernels are built again (a few\n"
+                                      "seconds the first time) and the image starts over without history.\n"
+                                      "RX 9000 only; saved with the INI.");
 }
 
 // The preset is the network: picking another one rebuilds OpenSR (the feature is recreated as on a resolution
@@ -3969,6 +4023,11 @@ void MenuCommon::RenderActiveUpscalerSettings(RenderMenuContext& ctx)
                                                                                           : "Vulkan"));
                 if (info.backend == ONR_RR_BACKEND_VULKAN && info.backend_message[0] != 0)
                     ImGui::TextWrapped("D3D12 not used: %s", info.backend_message);
+                ImGui::Text("Kernels: %s", info.compiler == 2   ? MenuLocale::Text("ACO (Legacy: LLPC)")
+                                           : info.compiler == 1 ? "ACO"
+                                                                : "LLPC");
+                if (info.compiler_message[0] != 0)
+                    ImGui::TextWrapped("ACO not used: %s", info.compiler_message);
 
                 if (info.message[0] != 0)
                     ImGui::TextWrapped("%s", info.message);
@@ -6462,20 +6521,6 @@ void MenuCommon::RenderFrameGenerationSelection(RenderMenuContext& ctx)
     auto& menuResScale = ctx.menuResScale;
     auto& primaryGpu = *ctx.primaryGpu;
 
-    bool external = config->ExternalFrameGeneration.value_or_default();
-    if (ImGui::Checkbox("External frame generation / MFG unlocker", &external))
-        config->ExternalFrameGeneration = external;
-    ShowTooltip("Leaves Streamline, Reflex and FG control to the game/external mod."
-                   "\nNR and NGX upscaling remain available. Save Settings and restart."
-                   "\nDoes not install an unlocker or enable FG in unsupported games.");
-    if (external != state.externalFrameGeneration)
-        ImGui::TextWrapped("Save Settings and restart to change frame-generation ownership.");
-    if (state.externalFrameGeneration)
-    {
-        ImGui::TextWrapped("External FG is active. Set the multiplier in the game or unlocker, not OptiScaler.");
-        return;
-    }
-
     /// FG INPUTS
 
     static std::vector<MenuOption<FGInput>> inputOptions;
@@ -6573,7 +6618,7 @@ void MenuCommon::RenderFrameGenerationSelection(RenderMenuContext& ctx)
 
     // DLSSG output requirements
     auto constexpr dlssgOutputIndex = (uint32_t) FGOutput::DLSSG;
-    // NeuralHub 0.8.0 serves real DLSS-FG networks on AMD through the same Streamline path.
+    // NeuralHub (0.8.0, 0.9.0) serves real DLSS-FG networks on AMD through the same Streamline path.
     const bool neuralHubDlssg = DlssNr::AmdBridge::NeuralHubFgInstalled();
     const bool maySupportDlssg = primaryGpu.vendorId == VendorId::Nvidia || neuralHubDlssg;
     const bool hasDlssgReplacement =
@@ -6581,8 +6626,11 @@ void MenuCommon::RenderFrameGenerationSelection(RenderMenuContext& ctx)
 
     if (neuralHubDlssg && primaryGpu.vendorId != VendorId::Nvidia)
     {
+        const char* hostBuild = DlssNr::AmdBridge::NgxHostBuild();
         outputOptions[dlssgOutputIndex].tooltip =
-            "DLSS-FG served by NeuralHub (danielblnc 0.8.0)\nNeeds OptiScaler\\streamline (sl.interposer.dll etc.)";
+            hostBuild && strcmp(hostBuild, "0.9.0") == 0
+                ? "DLSS-FG served by NeuralHub (danielblnc 0.9.0), up to 6X\nNeeds OptiScaler\\streamline (sl.interposer.dll etc.)"
+                : "DLSS-FG served by NeuralHub (danielblnc 0.8.0)\nNeeds OptiScaler\\streamline (sl.interposer.dll etc.)";
     }
     else if (!maySupportDlssg && hasDlssgReplacement)
     {
@@ -6626,7 +6674,8 @@ void MenuCommon::RenderFrameGenerationSelection(RenderMenuContext& ctx)
     // [FrameGen] OpenFGVulkan (experimental)
     auto constexpr openfgOutputIndex = (uint32_t) FGOutput::OpenFG;
     const bool openFgVulkan = state.swapchainApi == API::Vulkan && (config->OpenFGVulkan.value_or_default() ||
-                                                                    config->OpenFGVulkanFinalImage.value_or_default());
+                                                                    config->OpenFGVulkanFinalImage.value_or_default() ||
+                                                                    config->OpenFGVulkanNative.value_or_default());
     const bool openFgDx11 =
         state.swapchainApi == API::DX11 || state.swapchainInteropApi == SwapchainInteropApi::Dx11wDx12;
     outputOptions[openfgOutputIndex].set_disabled(
@@ -6639,12 +6688,14 @@ void MenuCommon::RenderFrameGenerationSelection(RenderMenuContext& ctx)
         const std::string xefgOnly = "With NR without upscaling, OptiFG runs on XeFG or DLSSG only";
         outputOptions[fsrfgOutputIndex].set_disabled(true, xefgOnly);
         // OpenFG takes the same guides on D3D12 and on the D3D11 -> D3D12 bridge with [FrameGen] OpenFGFinalImage
-        // (experimental), and on Vulkan in the D3D12 child window with OpenFGVulkanFinalImage
+        // (experimental), and on Vulkan in the D3D12 child window with OpenFGVulkanFinalImage or on the game's swapchain
+        // with OpenFGVulkanNative
         const bool openFgFinalImage =
-            config->OpenFGFinalImage.value_or_default() &&
-            ((state.swapchainApi == API::DX12 && state.swapchainInteropApi == SwapchainInteropApi::None) ||
-             state.swapchainInteropApi == SwapchainInteropApi::Dx11wDx12 ||
-             (state.swapchainApi == API::Vulkan && config->OpenFGVulkanFinalImage.value_or_default()));
+            (config->OpenFGFinalImage.value_or_default() &&
+             ((state.swapchainApi == API::DX12 && state.swapchainInteropApi == SwapchainInteropApi::None) ||
+              state.swapchainInteropApi == SwapchainInteropApi::Dx11wDx12 ||
+              (state.swapchainApi == API::Vulkan && config->OpenFGVulkanFinalImage.value_or_default()))) ||
+            (state.swapchainApi == API::Vulkan && config->OpenFGVulkanNative.value_or_default());
         outputOptions[openfgOutputIndex].set_disabled(!openFgFinalImage, xefgOnly);
 
         const auto output = config->FGOutput.value_or_default();
@@ -6945,7 +6996,10 @@ void MenuCommon::RenderFrameGenerationSelection(RenderMenuContext& ctx)
                         "Higher: the real frame shows sooner, one gap a little longer");
             ImGui::EndDisabled();
 
-            ImGui::Text("OpenFG: %s", OpenFG::Status().c_str());
+            if (const auto status = OpenFG::Status(); status.starts_with("not running"))
+                ImGui::TextColored(StatusError(), "OpenFG %s", status.c_str());
+            else
+                ImGui::Text("OpenFG: %s", status.c_str());
             float realMs = 0.0f, generatedMs = 0.0f;
             uint32_t count = 0;
             OpenFG::Timings(realMs, generatedMs, count);
@@ -6988,6 +7042,46 @@ void MenuCommon::RenderFrameGenerationSelection(RenderMenuContext& ctx)
         }
 
         ImGui::EndDisabled();
+
+        // danielblnc 0.9.0's DLSS-FG options, which the host reads from neuralhub.ini while the game runs
+        if (const char* hostBuild = DlssNr::AmdBridge::NgxHostBuild();
+            hostBuild && strcmp(hostBuild, "0.9.0") == 0 && DlssNr::AmdBridge::NeuralHubFgServed() &&
+            IdentifyGpu::getPrimaryGpu().vendorId != VendorId::Nvidia)
+        {
+            ImGui::Text("NeuralHub DLSS-FG (danielblnc 0.9.0)");
+            static const std::vector<MenuOption<std::string>> hostMultipliers = {
+                { "Game", "Game's choice", "The multiplier set in the game's menu" },
+                { "2x", "2X", "" }, { "3x", "3X", "" }, { "4x", "4X", "" },
+                { "5x", "5X", "Needs Streamline 2.14 or later" }, { "6x", "6X", "Needs Streamline 2.14 or later" },
+                { "Dynamic", "Dynamic", "The largest multiplier that fits the display's refresh rate" }
+            };
+            static const std::vector<MenuOption<std::string>> hostPresets = {
+                { "Auto", "Auto", "What the game asks for" },
+                { "A", "A", "" },
+                { "B", "B", "Needs the game's UI layers, otherwise it runs as A" },
+                { "C", "C (Lite)", "About twice as fast" }
+            };
+            static const std::vector<MenuOption<std::string>> hostQualities = {
+                { "Fast", "Fast", "Trades a little quality for speed" }, { "Reference", "Reference", "" }
+            };
+            const auto before = std::make_tuple(config->HostFgMultiplier.value_or_default(),
+                                                config->HostFgPreset.value_or_default(),
+                                                config->HostFgQuality.value_or_default());
+            std::string multiplier = std::get<0>(before), preset = std::get<1>(before), quality = std::get<2>(before);
+            ImGui::PushItemWidth(150.0f * menuResScale);
+            PopulateCombo("NeuralHub multiplier", multiplier, hostMultipliers);
+            ShowTooltip("Generated frames per rendered one; it changes while the game runs");
+            PopulateCombo("NeuralHub preset", preset, hostPresets);
+            PopulateCombo("NeuralHub quality", quality, hostQualities);
+            ImGui::PopItemWidth();
+            if (std::make_tuple(multiplier, preset, quality) != before)
+            {
+                config->HostFgMultiplier = multiplier;
+                config->HostFgPreset = preset;
+                config->HostFgQuality = quality;
+                AmdPreSr::NgxHostFgSettingsChanged();
+            }
+        }
 
         if (state.dlssgGameDMFGSupported && !dlssgInputOrOutput)
         {
@@ -10586,6 +10680,16 @@ void MenuCommon::RenderFpsOverlaySettings(RenderMenuContext& ctx)
             config->FpsOverlayShowRatio = fpsShowRatio;
         ShowTooltip("Shows the current render -> output resolution and upscale ratio in the overlay");
 
+        ImGui::TextUnformatted("Hardware");
+        ImGui::SameLine(0.0f, 6.0f);
+        ConfigCheckbox("GPU", config->FpsOverlayGpu,
+                       "GPU load, clocks, temperatures (edge, hotspot, memory), power, fan and VRAM\n"
+                       "Read from the AMD driver, not shown on other GPUs");
+        ImGui::SameLine(0.0f, 6.0f);
+        ConfigCheckbox("CPU", config->FpsOverlayCpu, "Total CPU load and clock");
+        ImGui::SameLine(0.0f, 6.0f);
+        ConfigCheckbox("RAM", config->FpsOverlayRam, "System memory in use and the game's own");
+
         const char* fpsPosition[] = { "Top Left", "Top Right", "Bottom Left", "Bottom Right" };
         const char* selectedPosition = fpsPosition[config->FpsOverlayPosition.value_or_default()];
 
@@ -11061,6 +11165,10 @@ void MenuCommon::RenderKeybindSettings(RenderMenuContext& ctx)
         fgEnable.Render(config->FGShortcutKey);
         dlssNrToggle.Render(config->DlssNrToggleKey);
         screenshot.Render(config->ScreenshotKey);
+
+        bool nrNotice = config->NrToggleNotice.value_or_default();
+        if (ImGui::Checkbox("Show a notice when the Neural Rendering key turns NR on or off", &nrNotice))
+            config->NrToggleNotice = nrNotice;
 
         bool withMenu = config->ScreenshotWithMenu.value_or_default();
         if (ImGui::Checkbox("Also save a copy with the menu or the FPS overlay when shown", &withMenu))

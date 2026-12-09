@@ -760,7 +760,7 @@ static bool RenoChoice(std::string_view key, const char* label, int* v, int lo, 
         { "MochizukiRenoFeedMode", "Auto\0Content meter\0Game exposure\0" },
         { "MochizukiRenoNormGovernor", "Off\0Slew\0Stable\0" },
         { "MochizukiRenoPassesMode", "Legacy\0Fast\0" },
-        { "MochizukiRenoFastMethod", "Extrapolation\0Feedback\0Hybrid\0Edit strength\0" },
+        { "MochizukiRenoFastMethod", "Extrapolation\0Feedback\0Hybrid\0Edit strength\0Interleaved\0" },
     };
     for (const auto& [name, items] : combos)
         if (key == name)
@@ -826,7 +826,8 @@ static void MochizukiRenoGroup(Config* config, int wanted, std::string_view only
             "MochizukiRenoFastExtrapolationHaloLimit", "MochizukiRenoFastFeedbackHaloLimit",
             "MochizukiRenoFastHybridHaloLimit",  "MochizukiRenoFastExtrapolationFine",
             "MochizukiRenoFastFeedbackFine",     "MochizukiRenoFastHybridFine",
-            "MochizukiRenoFastEditStrength",
+            "MochizukiRenoFastEditStrength",     "MochizukiRenoFastInterleavedPasses",
+            "MochizukiRenoFastInterleavedPreset", "MochizukiRenoFastInterleavedDepth",
         };
         for (const auto key : keys)
             MochizukiRenoGroup(config, 2, key);
@@ -924,7 +925,7 @@ static void MochizukiNetworkControls(Config* config)
     const auto data = Util::DllPath().parent_path() / L"dlssnr-amd";
     const bool smallModel = std::filesystem::exists(data / L"dlssnr-small.bin", ec);
     const bool experimentalFiles =
-        smallModel && std::filesystem::exists(data / L"aco" / L"experimental" / L"shaders" / L"fixed-attention.txt", ec);
+        smallModel && std::filesystem::exists(data / L"aco" / L"small-optimized" / L"shaders" / L"fixed-attention.txt", ec);
     const bool optimizedFiles = std::filesystem::exists(data / L"aco" / L"optimized" / L"dlssnr-optimized.delta", ec);
 
     const bool int4 = config->MochizukiInt4.value_or_default();
@@ -939,10 +940,10 @@ static void MochizukiNetworkControls(Config* config)
     };
     const Choice choices[] = {
         { "CC_SMALL_FP8", smallModel ? nullptr : "Needs dlssnr-amd\\dlssnr-small.bin, the model of NVIDIA's 310.9.16 DLL." },
-        { "CC_SMALL_FP8_EXPERIMENTAL", fp16Net             ? "Runs FP8 matrices, which only an RX 9000 has."
-                                       : !aco              ? "Needs ACO machine code (Performance and advanced)."
-                                       : !experimentalFiles ? "Needs dlssnr-amd\\aco\\experimental and the 310.9.16 model."
-                                                            : nullptr },
+        { "CC_SMALL_FP8_OPTIMIZED", fp16Net             ? "Runs FP8 matrices, which only an RX 9000 has."
+                                    : !aco              ? "Needs ACO machine code (Performance and advanced)."
+                                    : !experimentalFiles ? "Needs dlssnr-amd\\aco\\small-optimized and the 310.9.16 model."
+                                                         : nullptr },
         { "CC_SILVER_AARDWOLD", nullptr },
         { "CC_SILVER_AARDWOLD_OPTIMIZED", fp16Net         ? "Made for the RX 9000 only."
                                           : !aco          ? "Needs ACO machine code (Performance and advanced)."
@@ -971,12 +972,24 @@ static void MochizukiNetworkControls(Config* config)
     }
     HelpMarker("The network NR runs, by its name in NVIDIA's DLL, as mochizuki's NR Control lists them."
                "\nCC_SMALL_FP8: the model of 310.9.16, the default and fastest."
-               "\nCC_SMALL_FP8_EXPERIMENTAL: that model made faster by mochizuki; its picture differs somewhat."
+               "\nCC_SMALL_FP8_OPTIMIZED: that model made faster by mochizuki; its picture differs somewhat."
                "\nCC_SILVER_AARDWOLD: the model of 310.8."
                "\nCC_SILVER_AARDWOLD_OPTIMIZED: the 310.8 model made faster by mochizuki, its picture very close."
                "\nThe two faster ones need ACO on an RX 9000; their weights are made from the installed model the"
                "\nfirst time. Switching builds the other network in a few seconds while the current one keeps"
                "\nrunning; no restart.");
+    if (current == 1)
+    {
+        // Quality, Performance, Ultra Performance: MochizukiSmallOptimizedLayers 0, 2, 3 (1, Balanced, runs Quality)
+        const uint32_t v = config->MochizukiSmallOptimizedLayers.value_or_default();
+        int layers = v >= 3 ? 2 : v == 2 ? 1 : 0;
+        if (ImGui::Combo("Optimized layers##small", &layers, "Quality\0Performance\0Ultra Performance\0"))
+            config->MochizukiSmallOptimizedLayers = layers == 2 ? 3u : layers == 1 ? 2u : 0u;
+        HelpMarker("How far CC_SMALL_FP8_OPTIMIZED goes. Quality (default): as before. Performance: fixed"
+                   "\nattention on the first block and, at 4K-class frames, fewer keys in some attention heads."
+                   "\nUltra Performance (the fastest): also int4 layers in the middle of the network. The picture"
+                   "\nmoves a little further from CC_SMALL_FP8's at each level. A change rebuilds the network.");
+    }
     if (current == 3)
     {
         int layers = int(std::min(config->MochizukiOptimizedLayers.value_or_default(), 3u));
@@ -993,13 +1006,14 @@ static void ResetMochizuki(Config* c)
 {
     // The keys the page no longer shows (no effect in the RenoDX stage) go back to their defaults too.
     Unset(c->MochizukiHistoryStrength, c->MochizukiStabilizerStrength, c->MochizukiStabilizerThreshold,
-          c->MochizukiInt4, c->MochizukiOptimizedLayers, c->MochizukiOriginalModel, c->MochizukiExperimental, c->MochizukiCascadeDetail,
+          c->MochizukiInt4, c->MochizukiOptimizedLayers, c->MochizukiOriginalModel, c->MochizukiExperimental, c->MochizukiSmallOptimizedLayers, c->MochizukiCascadeDetail,
           c->MochizukiAntiHalo,
           c->MochizukiJitterHistory, c->MochizukiAntiHaloStrength, c->MochizukiPassEstimate, c->MochizukiApplyModel,
           c->MochizukiUseDepth, c->MochizukiDynamicResolution, c->MochizukiPreprocess, c->MochizukiPreprocessExposure,
           c->MochizukiPreprocessBias, c->MochizukiPreprocessCurve, c->MochizukiPreprocessContrast,
           c->MochizukiPreprocessSaturation, c->MochizukiLayerMode, c->MochizukiNoiseEveryFrame,
-          c->MochizukiStyleGrade, c->MochizukiHistoryPrecision, c->MochizukiPreprocessInverse);
+          c->MochizukiStyleGrade, c->MochizukiStyleGradeAcceleration, c->MochizukiHistoryPrecision,
+          c->MochizukiPreprocessInverse);
 #define MZR_F(name, def, lo, hi, group, label, member, help) Unset(c->name);
 #define MZR_U MZR_F
 #define MZR_B MZR_F
@@ -1245,6 +1259,12 @@ static void RuntimeCombo(Config* config)
     const auto dir = Util::DllPath().parent_path();
     bool installed[std::size(runtimes)] {};
     int count = 0;
+    if (const char* note = DlssNr::Backend::LinuxUnavailableNote())
+    {
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.f, .45f, .35f, 1.f));
+        ImGui::TextWrapped("%s", note);
+        ImGui::PopStyleColor();
+    }
     for (size_t i = 0; i < std::size(runtimes); ++i)
     {
         installed[i] = runtimes[i].file == nullptr ? true : std::filesystem::exists(dir / runtimes[i].file, ec);
@@ -1984,6 +2004,14 @@ static void RenderMenuBody(Config* config, float menuResScale, bool embeddedInPu
                 HelpMarker("Natural and Cinematic: the network's answer is graded afterwards, as NVIDIA's DLL"
                            "\ndoes, so the two styles look apart. Off gives the picture they had before (little"
                            "\ndifference in some games). Standard is not graded. No rebuild.");
+                if (styleGrade)
+                {
+                    bool accel = config->MochizukiStyleGradeAcceleration.value_or_default();
+                    if (ImGui::Checkbox("Faster grade", &accel))
+                        config->MochizukiStyleGradeAcceleration = accel;
+                    HelpMarker("The same grade worked out in one step instead of from its tables: a little less GPU"
+                               "\ntime, the picture the same but for rounding. RX 9000 only. No rebuild.");
+                }
                 FoveationControls(config);
             }
             if (auto section = ScopedCollapsingHeader("Passes##mzsection", ImGuiTreeNodeFlags_DefaultOpen);
@@ -2137,7 +2165,7 @@ static void RenderMenuBody(Config* config, float menuResScale, bool embeddedInPu
                                        "\nlooks wrong. Save Settings and start the game again to apply it."
                                  : "Runs the network as machine code made in advance by ACO, the Linux driver's compiler,"
                                    "\ninstead of compiling it with AMD's Windows one: about a fifth faster, the same picture."
-                                   "\nCC_SMALL_FP8_EXPERIMENTAL and CC_SILVER_AARDWOLD_OPTIMIZED need it. Tested by its"
+                                   "\nCC_SMALL_FP8_OPTIMIZED and CC_SILVER_AARDWOLD_OPTIMIZED need it. Tested by its"
                                    "\nauthor on AMD Software 26.9.2 only; if the game crashes or the picture is wrong, turn"
                                    "\nit off. Save Settings and start the game again to apply it.");
                 if (rx6000)
@@ -2184,7 +2212,10 @@ static void RenderMenuBody(Config* config, float menuResScale, bool embeddedInPu
                                     info.model_w, info.model_h, info.frame_w, info.frame_h, info.max_passes);
                     if (info.struct_size >= offsetof(MochizukiNrInfo, experimental) + sizeof info.experimental &&
                         info.experimental)
-                        ImGui::TextUnformatted("Running the FP8 experimental network");
+                        ImGui::Text("Running CC_SMALL_FP8_OPTIMIZED, Optimized layers: %s",
+                                    MenuLocale::Text(info.experimental >= 4   ? "Ultra Performance"
+                                                     : info.experimental == 3 ? "Performance"
+                                                                              : "Quality"));
                     if (info.struct_size >= offsetof(MochizukiNrInfo, optimized) + sizeof info.optimized &&
                         info.optimized)
                         ImGui::Text("Running the optimized network, Optimized layers: %s",
@@ -2485,12 +2516,13 @@ static void RenderMenuBody(Config* config, float menuResScale, bool embeddedInPu
             bool hasToneCurve = false;
             {
                 const char* runtime = DlssNr::AmdBridge::RuntimeName();
-                bool hasScale = false, hasQuality = false;
+                bool hasScale = false, hasQuality = false, hasSuperfast = false;
                 for (const auto* layout : AmdPreSr::kAmdLayouts)
                     if (runtime && std::strcmp(layout->name, runtime) == 0)
                     {
                         hasScale = layout->scale != 0;
                         hasQuality = (layout->quality != 0) || (layout->abi >= 3 && layout->nrdxInit != 0);
+                        hasSuperfast = layout->abi >= 3;
                         hasToneCurve = layout->toneCurve != 0;
                     }
                 // One strength for both ways of putting the network back: the runtime's Scale, or with the RenoDX
@@ -2516,14 +2548,22 @@ static void RenderMenuBody(Config* config, float menuResScale, bool embeddedInPu
                            "\nstrength and every change restarts the model's history."
                            "\n\nNeeds the danielblnc runtime 0.3.1 or later without the composition.");
                 ImGui::BeginDisabled(!hasQuality);
-                int quality = std::clamp(config->AmdQuality.value_or_default(), 0, 1);
-                if (ImGui::Combo("DLSS 5 mode", &quality, "Fast\0Quality\0"))
+                // Superfast is Fast on a runtime before 0.9.0.
+                int quality = config->AmdQuality.value_or_default();
+                quality = !hasSuperfast && quality == 2 ? 0 : std::clamp(quality, 0, hasSuperfast ? 2 : 1);
+                if (ImGui::Combo("DLSS 5 mode", &quality, hasSuperfast ? "Fast\0Quality\0Superfast\0" : "Fast\0Quality\0"))
                     config->AmdQuality = quality;
                 ImGui::EndDisabled();
-                HelpMarker("Fast: cheaper arithmetic where the difference is barely visible, about 13%"
-                           "\nfaster (RX 9000; on other GPUs only the colour conversion changes)."
-                           "\nQuality: NVIDIA's own arithmetic."
-                           "\n\nNeeds the danielblnc runtime 0.4.2 or later.");
+                if (hasSuperfast)
+                    HelpMarker("Fast: cheaper arithmetic where the difference is barely visible.\nQuality: NVIDIA's "
+                               "own arithmetic.\nSuperfast: faster than Fast on RX 7000 and RX 6000, with a slight "
+                               "brightness\nshift in some scenes (fog can look a little lighter). An RX 9000 runs "
+                               "Fast instead.");
+                else
+                    HelpMarker("Fast: cheaper arithmetic where the difference is barely visible, about 13%"
+                               "\nfaster (RX 9000; on other GPUs only the colour conversion changes)."
+                               "\nQuality: NVIDIA's own arithmetic."
+                               "\n\nNeeds the danielblnc runtime 0.4.2 or later.");
             }
             static int passes = 1;
             static bool editingPasses = false;

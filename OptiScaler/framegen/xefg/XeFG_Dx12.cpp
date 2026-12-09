@@ -144,13 +144,14 @@ bool XeFG_Dx12::CreateSwapchainContext(ID3D12Device* device)
 
     } while (false);
 
-    if (!createResult)
+    // Callers take a context as created, a half initialized one is destroyed so the next try starts over
+    if (!createResult && _swapChainContext != nullptr)
     {
-        if (_swapChainContext != nullptr)
-        {
-            XeFGProxy::Destroy()(_swapChainContext);
-            _swapChainContext = nullptr;
-        }
+        auto result = XeFGProxy::Destroy()(_swapChainContext);
+        LOG_DEBUG("Destroyed the half initialized context: {} ({})", magic_enum::enum_name(result), (UINT) result);
+        _swapChainContext = nullptr;
+
+        // After the context, like DestroySwapchainContext
         if (xellAcquired)
             InputCommon::release_xefg_xell();
     }
@@ -1383,8 +1384,6 @@ void XeFG_Dx12::CreateObjects(ID3D12Device* InDevice)
     do
     {
         HRESULT result;
-        ID3D12CommandAllocator* allocator = nullptr;
-        ID3D12GraphicsCommandList* cmdList = nullptr;
         ID3D12CommandQueue* cmdQueue = nullptr;
 
         // FG

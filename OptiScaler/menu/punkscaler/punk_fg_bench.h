@@ -9,6 +9,7 @@ struct CaptureResult
     bool valid = false;
     double avgFps = 0.0;
     double onePercentLowFps = 0.0;
+    double pointOnePercentLowFps = 0.0;
     double avgFrameMs = 0.0;
     double baseFpsEst = 0.0;
     int multiplier = 1;
@@ -42,4 +43,7 @@ bool HasComparison();
 double BaseFpsDelta();    // FgBase - NoFgBase (negative = real cost)
 double BaseFpsDeltaPct(); // % change in base FPS
 double PassCostMs();      // (1000/FgBase) - (1000/NoFgBase)
+
+// Exports latest Base/FG benchmark results to OptiScaler/benchmarks/*.csv and returns saved path (or empty on error)
+std::string ExportCsv(const std::string& upscalerLabel, const std::string& fgLabel);
 } // namespace PunkFgBench
