@@ -471,6 +471,7 @@ class State
     ApiUpscalerInput currentInputApiName;
 
     bool isShuttingDown = false;
+    std::atomic<bool> pendingFfxSrHotSwap { false };
     std::set<PVOID> modulesToFree;
     std::mutex modulesToFreeMutex;
 

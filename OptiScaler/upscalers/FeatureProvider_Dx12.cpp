@@ -302,6 +302,20 @@ bool FeatureProvider_Dx12::ChangeFeature(Upscaler upscaler, ID3D12Device* device
     // create new feature
     if (contextData->changeBackendCounter == 2)
     {
+        if (state.pendingFfxSrHotSwap.exchange(false))
+        {
+            if (FfxApiProxy::HotSwapFfxDx12_SR())
+            {
+                LOG_INFO("Hot-Swap FFX SR completed -> {}", FfxApiProxy::GetActiveFfxSrSummary());
+            }
+            else
+            {
+                LOG_WARN("Hot-Swap FFX SR failed; keeping previous FFX SR module");
+                ImGui::InsertNotification(
+                    { ImGuiToastType::Warning, 6000, "Hot-Swap FFX falló; se conservó la DLL anterior" });
+            }
+        }
+
         LOG_INFO("Creating new {} upscaler", UpscalerDisplayName(state.newBackend));
         contextData->feature.reset();
 

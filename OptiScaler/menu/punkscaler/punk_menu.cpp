@@ -1667,27 +1667,76 @@ void RenderTabEscalado(const PunkHud::TelemetryFrame& tel)
             };
             static constexpr const char* kSrVarKeys[] = { "default", "community-4.1.1b", "helixsr", "wronggpu" };
 
+            // Escanea variantes personalizadas en OptiScaler\FSR_Versions\ (caché refrescable)
+            static std::vector<FfxApiProxy::FsrVersionEntry> s_customFsrVersions;
+            static bool s_scannedFsrVersions = false;
+            if (!s_scannedFsrVersions)
+            {
+                s_customFsrVersions = FfxApiProxy::ScanFsrVersions();
+                s_scannedFsrVersions = true;
+            }
+
+            std::vector<std::string> varKeys(kSrVarKeys, kSrVarKeys + 4);
+            std::vector<std::string> varLabels(kSrVarBaseLabels, kSrVarBaseLabels + 4);
+            std::vector<std::string> varTips(kSrVarTips, kSrVarTips + 4);
+            std::vector<bool> varInstalled(4, false);
+            for (int i = 0; i < 4; ++i)
+                varInstalled[i] = g_diskCache.srVariants[i];
+
+            for (const auto& cv : s_customFsrVersions)
+            {
+                varKeys.push_back(cv.key);
+                varLabels.push_back("FSR_Versions · " + cv.label);
+                varTips.push_back("DLL personalizada en OptiScaler\\FSR_Versions\\ [" + cv.shortHash +
+                                  "]. Soporta Hot-Swap en vivo en DX12.");
+                varInstalled.push_back(true);
+            }
+
             int srVarIdx = 0;
             const auto curVar = cfg->FfxSrVariant.value_or_default();
-            for (int i = 0; i < 4; ++i)
-                if (_stricmp(curVar.c_str(), kSrVarKeys[i]) == 0)
-                    srVarIdx = i;
+            for (size_t i = 0; i < varKeys.size(); ++i)
+                if (_stricmp(curVar.c_str(), varKeys[i].c_str()) == 0)
+                    srVarIdx = static_cast<int>(i);
 
             {
-                std::array<PunkWidgets::RichComboItem, 4> srItems {};
-                for (int i = 0; i < 4; ++i)
+                std::vector<PunkWidgets::RichComboItem> srItems(varKeys.size());
+                for (size_t i = 0; i < varKeys.size(); ++i)
                 {
-                    const bool inst = g_diskCache.srVariants[i];
-                    srItems[i] = { kSrVarBaseLabels[i], inst ? "Listo" : "No instalado", kSrVarTips[i], inst };
+                    srItems[i] = { varLabels[i].c_str(), varInstalled[i] ? "Listo" : "No instalado",
+                                   varTips[i].c_str(), varInstalled[i] };
                 }
-                if (PunkWidgets::RichComboRow("Proveedor FFX / Mod DLSS", &srVarIdx, srItems.data(), 4, 260.0f, false,
-                                              "Selecciona la DLL de superresolución FFX/DLSS en disco. Requiere guardar y reiniciar.",
-                                              true, true))
+                const bool canHotSwapDx12 =
+                    (state.currentFeature != nullptr && curUp == Upscaler::FFX &&
+                     state.currentFeature->Api() == API::DX12);
+                if (PunkWidgets::RichComboRow(
+                        "Proveedor FFX / Mod DLSS", &srVarIdx, srItems.data(), static_cast<int>(srItems.size()),
+                        260.0f, false,
+                        canHotSwapDx12
+                            ? "Cambia la DLL FFX/FSR 4 en vivo (Hot-Swap DX12 con rollback automático) o desde OptiScaler\\FSR_Versions\\."
+                            : "Selecciona la DLL de superresolución FFX/DLSS en disco (también detecta OptiScaler\\FSR_Versions\\).",
+                        !canHotSwapDx12, true))
                 {
-                    cfg->FfxSrVariant = kSrVarKeys[srVarIdx];
-                    MarkDirty(true);
-                    PunkWidgets::ShowToast(std::string("Proveedor → ") + kSrVarBaseLabels[srVarIdx] + " · Reiniciar", true);
+                    cfg->FfxSrVariant = varKeys[srVarIdx];
+                    if (canHotSwapDx12)
+                    {
+                        state.pendingFfxSrHotSwap = true;
+                        state.newBackend = Upscaler::FFX;
+                        state.changeBackend[state.currentFeature->Handle()->Id] = true;
+                        MarkDirty(false);
+                        PunkWidgets::ShowToast("Hot-Swap FFX → " + varLabels[srVarIdx] + "...");
+                    }
+                    else
+                    {
+                        MarkDirty(true);
+                        PunkWidgets::ShowToast("Proveedor → " + varLabels[srVarIdx] + " · Reiniciar", true);
+                    }
                 }
+            }
+
+            // Badge de DLL FFX activa en memoria
+            {
+                const std::string activeDll = FfxApiProxy::GetActiveFfxSrSummary();
+                PunkWidgets::KeyValueRow("DLL FFX activa", activeDll.c_str(), &pal.textSec);
             }
 
             if (!isRdna4)

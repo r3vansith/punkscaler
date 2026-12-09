@@ -25,6 +25,7 @@
 #include <magic_enum.hpp>
 // BISECT bridge: fork-only wide-log macros used by the fork proxy body
 #include <spdlog/spdlog.h>
+#include <fstream>
 #include <string>
 #define WLOG_DEBUG(...) spdlog::debug(__VA_ARGS__)
 #define WLOG_INFO(...) spdlog::info(__VA_ARGS__)
@@ -498,6 +499,128 @@ class FfxApiProxy
         return loadResult;
     }
 
+    struct FsrVersionEntry
+    {
+        std::string key;
+        std::string label;
+        std::wstring path;
+        std::string fileVersion;
+        std::string shortHash;
+    };
+
+    static std::string ReadDllVersionString(const std::wstring& path)
+    {
+        DWORD handle = 0;
+        DWORD sz = GetFileVersionInfoSizeW(path.c_str(), &handle);
+        if (sz == 0)
+            return {};
+        std::vector<BYTE> buf(sz);
+        if (!GetFileVersionInfoW(path.c_str(), handle, sz, buf.data()))
+            return {};
+        VS_FIXEDFILEINFO* ffi = nullptr;
+        UINT len = 0;
+        if (!VerQueryValueW(buf.data(), L"\\", reinterpret_cast<LPVOID*>(&ffi), &len) || ffi == nullptr)
+            return {};
+        char ver[64] {};
+        std::snprintf(ver, sizeof(ver), "%u.%u.%u.%u", HIWORD(ffi->dwFileVersionMS), LOWORD(ffi->dwFileVersionMS),
+                      HIWORD(ffi->dwFileVersionLS), LOWORD(ffi->dwFileVersionLS));
+        return ver;
+    }
+
+    static std::string ComputeShortFileHash(const std::wstring& path)
+    {
+        std::ifstream ifs(path, std::ios::binary);
+        if (!ifs.is_open())
+            return {};
+        uint64_t h = 14695981039346656037ull;
+        char buf[8192];
+        // Hash first 64 KB + file size for sub-millisecond fingerprint
+        std::error_code ec;
+        const auto fsz = std::filesystem::file_size(path, ec);
+        h ^= static_cast<uint64_t>(fsz);
+        h *= 1099511628211ull;
+        size_t total = 0;
+        while (ifs && total < 65536)
+        {
+            ifs.read(buf, sizeof(buf));
+            const auto n = static_cast<size_t>(ifs.gcount());
+            if (n == 0)
+                break;
+            for (size_t i = 0; i < n; ++i)
+            {
+                h ^= static_cast<uint8_t>(buf[i]);
+                h *= 1099511628211ull;
+            }
+            total += n;
+        }
+        char hex[16] {};
+        std::snprintf(hex, sizeof(hex), "%08x", static_cast<uint32_t>(h ^ (h >> 32)));
+        return hex;
+    }
+
+    static std::vector<FsrVersionEntry> ScanFsrVersions()
+    {
+        std::vector<FsrVersionEntry> out;
+        std::error_code ec;
+        const auto versionsDir = Util::DllPath().parent_path() / L"OptiScaler" / L"FSR_Versions";
+        if (!std::filesystem::exists(versionsDir, ec) || !std::filesystem::is_directory(versionsDir, ec))
+            return out;
+
+        for (const auto& entry : std::filesystem::directory_iterator(versionsDir, ec))
+        {
+            std::filesystem::path dllPath;
+            std::string displayName;
+            if (entry.is_regular_file(ec) && _wcsicmp(entry.path().extension().c_str(), L".dll") == 0)
+            {
+                dllPath = entry.path();
+                displayName = wstring_to_string(entry.path().stem().wstring());
+            }
+            else if (entry.is_directory(ec))
+            {
+                auto cand = entry.path() / L"amd_fidelityfx_upscaler_dx12.dll";
+                if (std::filesystem::exists(cand, ec))
+                {
+                    dllPath = cand;
+                    displayName = wstring_to_string(entry.path().filename().wstring());
+                }
+            }
+            if (dllPath.empty())
+                continue;
+            FsrVersionEntry item {};
+            item.key = "custom:" + displayName;
+            item.path = dllPath.wstring();
+            item.fileVersion = ReadDllVersionString(item.path);
+            item.shortHash = ComputeShortFileHash(item.path);
+            item.label = displayName;
+            if (!item.fileVersion.empty())
+                item.label += " (v" + item.fileVersion + ")";
+            out.push_back(std::move(item));
+        }
+        std::sort(out.begin(), out.end(),
+                  [](const FsrVersionEntry& a, const FsrVersionEntry& b) { return a.label < b.label; });
+        return out;
+    }
+
+    static std::string GetActiveFfxSrSummary()
+    {
+        const std::wstring& p = !upscaling_dx12.filePath.empty() ? upscaling_dx12.filePath : main_dx12.filePath;
+        if (p.empty())
+            return "No cargada";
+        const auto fsPath = std::filesystem::path(p);
+        std::string name = wstring_to_string(fsPath.filename().wstring());
+        const auto parent = fsPath.parent_path().filename().wstring();
+        if (!parent.empty() && _wcsicmp(parent.c_str(), L"OptiScaler") != 0)
+            name = wstring_to_string(parent) + "/" + name;
+        const std::string ver = ReadDllVersionString(p);
+        const std::string hash = ComputeShortFileHash(p);
+        std::string res = name;
+        if (!ver.empty())
+            res += " · v" + ver;
+        if (!hash.empty())
+            res += " [" + hash + "]";
+        return res;
+    }
+
     static std::wstring ResolveFfxSrOverridePath()
     {
         const auto& cfg = *Config::Instance();
@@ -519,7 +642,17 @@ class FfxApiProxy
         };
 
         const auto variant = cfg.FfxSrVariant.value_or_default();
-        if (_stricmp(variant.c_str(), "community-4.1.1b") == 0)
+        if (variant.rfind("custom:", 0) == 0)
+        {
+            const auto customName = string_to_wstring(variant.substr(7));
+            auto found = tryFirstExisting({
+                optiDir / L"FSR_Versions" / (customName + L".dll"),
+                optiDir / L"FSR_Versions" / customName / L"amd_fidelityfx_upscaler_dx12.dll",
+            });
+            if (!found.empty())
+                return found;
+        }
+        else if (_stricmp(variant.c_str(), "community-4.1.1b") == 0)
         {
             auto found = tryFirstExisting({
                 optiDir / L"FSR4_Community_4.1.1B" / L"amd_fidelityfx_upscaler_dx12.dll",
@@ -605,6 +738,79 @@ class FfxApiProxy
                 FSR4Models::Hook(hMod);
             },
             ResolveFfxSrOverridePath());
+    }
+
+    // Safe DX12 Hot-Swap of amd_fidelityfx_upscaler_dx12.dll: loads & validates the new DLL first
+    // before swapping function pointers, rolling back cleanly if load/export resolution fails.
+    static bool HotSwapFfxDx12_SR()
+    {
+        std::wstring targetPath = ResolveFfxSrOverridePath();
+        std::error_code ec;
+        if (targetPath.empty())
+        {
+            const auto dllDir = Util::DllPath().parent_path();
+            const auto optiCand = dllDir / L"OptiScaler" / L"amd_fidelityfx_upscaler_dx12.dll";
+            const auto rootCand = dllDir / L"amd_fidelityfx_upscaler_dx12.dll";
+            if (std::filesystem::exists(optiCand, ec))
+                targetPath = optiCand.wstring();
+            else if (std::filesystem::exists(rootCand, ec))
+                targetPath = rootCand.wstring();
+        }
+        if (targetPath.empty() || !std::filesystem::exists(targetPath, ec))
+        {
+            LOG_WARN("HotSwapFfxDx12_SR: target DLL not found");
+            return false;
+        }
+        if (!upscaling_dx12.filePath.empty() && _wcsicmp(upscaling_dx12.filePath.c_str(), targetPath.c_str()) == 0)
+        {
+            LOG_INFO("HotSwapFfxDx12_SR: already using {}", wstring_to_string(targetPath));
+            return true;
+        }
+
+        HMODULE newMod = NtdllProxy::LoadLibraryExW_Ldr(targetPath.c_str(), NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
+        if (newMod == nullptr)
+            newMod = LoadLibraryExW(targetPath.c_str(), NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
+        if (newMod == nullptr)
+        {
+            LOG_ERROR("HotSwapFfxDx12_SR: failed to load {} (err={})", wstring_to_string(targetPath), GetLastError());
+            return false;
+        }
+
+        auto getProc = KernelBaseProxy::GetProcAddress_();
+        FfxModule next {};
+        next.dll = newMod;
+        next.filePath = targetPath;
+        next.CreateContext = (PfnFfxCreateContext) getProc(newMod, "ffxCreateContext");
+        next.DestroyContext = (PfnFfxDestroyContext) getProc(newMod, "ffxDestroyContext");
+        next.Configure = (PfnFfxConfigure) getProc(newMod, "ffxConfigure");
+        next.Dispatch = (PfnFfxDispatch) getProc(newMod, "ffxDispatch");
+        next.Query = (PfnFfxQuery) getProc(newMod, "ffxQuery");
+
+        if (next.CreateContext == nullptr || next.DestroyContext == nullptr || next.Configure == nullptr ||
+            next.Dispatch == nullptr || next.Query == nullptr)
+        {
+            LOG_ERROR("HotSwapFfxDx12_SR: missing FFX exports in {}, rolling back", wstring_to_string(targetPath));
+            FreeLibrary(newMod);
+            return false;
+        }
+
+        FSR4Presets::Hook(newMod);
+        FSR4Models::Hook(newMod);
+        UpdateFeatureVersionDx12(next, FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE, "SR-HotSwap");
+
+        HMODULE oldMod = upscaling_dx12.dll;
+        upscaling_dx12 = next;
+        State::Instance().ffxUpscalerVersionsDx12.ids.clear();
+        State::Instance().ffxUpscalerVersionsDx12.names.clear();
+
+        if (oldMod != nullptr && oldMod != newMod && oldMod != main_dx12.dll)
+        {
+            std::scoped_lock lk(State::Instance().modulesToFreeMutex);
+            State::Instance().modulesToFree.insert(oldMod);
+        }
+
+        LOG_INFO("HotSwapFfxDx12_SR: active SR DLL -> {}", wstring_to_string(targetPath));
+        return true;
     }
 
     static bool InitFfxDx12_FG(HMODULE module = nullptr)
