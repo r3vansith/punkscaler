@@ -67,7 +67,7 @@ constexpr const char* kTabLabels[TabCount] = {
     "Neural",
     "Latencia",
     "Sistema",
-    "Extras",
+    "Avanzado",
 };
 
 int g_activeTab = TabResumen;
@@ -144,8 +144,7 @@ void RefreshDiskAvailabilityCache()
     }
 }
 
-// Pending selectors (require explicit "Aplicar" to avoid accidental mid-browse context recreates)
-int g_pendingUpscalerIdx = -1;
+// Pending selectors
 int g_pendingRrEngineIdx = -1;
 int g_savedDlssgOverride = -1;
 int g_savedXeFgOverride = -1;
@@ -592,6 +591,153 @@ bool IsFgActiveNow(int* outMultiplier = nullptr, std::string* outName = nullptr)
     return false;
 }
 
+// ============================================================================
+// CATÁLOGO UNIFICADO DE ESCALADORES Y ESTADO UNIFICADO DE FRAME GEN
+// ============================================================================
+struct UpscalerSpec
+{
+    Upscaler value;
+    const char* label;
+    const char* sublabel;
+    const char* tip;
+};
+
+constexpr std::array<UpscalerSpec, 6> kUpscalerCatalog = {{
+    { Upscaler::FFX, "FSR 4 / 3.1 (FFX)", "FFX 4.1 / 3.1",
+      "AMD FidelityFX Super Resolution 4 (FP8 en RDNA 4) o FSR 3.1 según el proveedor FFX seleccionado." },
+    { Upscaler::XeSS, "XeSS", "Intel XeSS 2.0",
+      "Intel Xe Super Sampling 2.0 (DP4a en GPU AMD/NVIDIA o XMX en Intel Arc)." },
+    { Upscaler::FSR22, "FSR 2.2", "FidelityFX 2.2",
+      "AMD FSR 2.2.1 temporal clásico. Útil si un motor presenta artefactos con FSR 3.1/4." },
+    { Upscaler::FSR21, "FSR 2.1.2", "FidelityFX 2.1",
+      "AMD FSR 2.1.2 legado para máxima compatibilidad en juegos antiguos." },
+    { Upscaler::DLSS, "DLSS", "NVIDIA NGX",
+      "Passthrough directo a nvngx_dlss.dll (en AMD usa NeuralHub 0.9.0 si está instalado)." },
+    { Upscaler::OpenSr, "OpenSR (DLSS AMD)", "Presets K / L / M",
+      "Ejecuta los pesos reales de nvngx_dlss.dll en GPU AMD RDNA 4 mediante OpenSrRuntime.dll (Presets K, L, M)." },
+}};
+
+Upscaler GetConfiguredUpscaler()
+{
+    const auto* cfg = Config::Instance();
+    return cfg->OpenSrEnabled.value_or_default() ? Upscaler::OpenSr : cfg->Dx12Upscaler.value_or_default();
+}
+
+int GetConfiguredUpscalerIndex()
+{
+    const Upscaler cur = GetConfiguredUpscaler();
+    for (int i = 0; i < static_cast<int>(kUpscalerCatalog.size()); ++i)
+    {
+        if (kUpscalerCatalog[i].value == cur)
+            return i;
+    }
+    return 0;
+}
+
+const char* GetActiveFfxVariantShortLabel()
+{
+    const auto curVar = Config::Instance()->FfxSrVariant.value_or_default();
+    if (_stricmp(curVar.c_str(), "community-4.1.1b") == 0)
+        return "FSR 4.1.1B";
+    if (_stricmp(curVar.c_str(), "helixsr") == 0)
+        return "HelixSR";
+    if (_stricmp(curVar.c_str(), "wronggpu") == 0)
+        return "WrongGPU";
+    return nullptr;
+}
+
+std::array<PunkWidgets::RichComboItem, 6> BuildUpscalerComboItems(bool includeSublabels)
+{
+    auto& state = State::Instance();
+    const Upscaler curUp = GetConfiguredUpscaler();
+    const bool openSrOk = g_diskCache.openSrUsable || (curUp == Upscaler::OpenSr) ||
+                          (state.currentFeature != nullptr &&
+                           state.currentFeature->GetUpscalerType() == Upscaler::OpenSr);
+    const std::string& openSrReason = g_diskCache.openSrReason;
+
+    std::array<PunkWidgets::RichComboItem, 6> items {};
+    for (int i = 0; i < static_cast<int>(kUpscalerCatalog.size()); ++i)
+    {
+        const auto& spec = kUpscalerCatalog[i];
+        const bool isOpenSr = (spec.value == Upscaler::OpenSr);
+        const bool itemEnabled = !isOpenSr || openSrOk;
+        const char* sub = nullptr;
+        if (isOpenSr && !itemEnabled)
+            sub = "No disp.";
+        else if (includeSublabels)
+            sub = spec.sublabel;
+        const char* tip = (isOpenSr && !itemEnabled && !openSrReason.empty()) ? openSrReason.c_str() : spec.tip;
+        items[i] = { spec.label, sub, tip, itemEnabled };
+    }
+    return items;
+}
+
+void ApplyUpscalerSelection(int idx, bool rrActive)
+{
+    auto* cfg = Config::Instance();
+    auto& state = State::Instance();
+    const int safeIdx = std::clamp(idx, 0, static_cast<int>(kUpscalerCatalog.size()) - 1);
+    const auto& spec = kUpscalerCatalog[safeIdx];
+    cfg->Dx12Upscaler = spec.value;
+    cfg->OpenSrEnabled = (spec.value == Upscaler::OpenSr);
+    if (!rrActive)
+    {
+        state.newBackend = spec.value;
+        MarkAllBackendsChanged();
+        PunkWidgets::ShowToast(std::string("Escalador → ") + spec.label);
+    }
+    else
+    {
+        PunkWidgets::ShowToast(std::string("Escalador de respaldo → ") + spec.label);
+    }
+    MarkDirty();
+}
+
+struct FgUiStatus
+{
+    std::string chipText;
+    std::string compactText;
+    const char* tooltip = "";
+    bool isLive = false;
+    bool isWarn = false;
+};
+
+FgUiStatus ResolveFgUiStatus(const PunkHud::TelemetryFrame& tel)
+{
+    const auto& state = State::Instance();
+    FgUiStatus st {};
+    if (tel.fgActive)
+    {
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "ON %d× · %s", tel.fgMultiplier, tel.fgLabel.c_str());
+        st.chipText = buf;
+        st.compactText = tel.fgLabel;
+        st.tooltip = "Frame Generation activo en tiempo real en esta sesión.";
+        st.isLive = true;
+        return st;
+    }
+    if (state.fgSettingsChanged)
+    {
+        st.chipText = "Pendiente reiniciar";
+        st.compactText = "Reiniciar";
+        st.tooltip = "Cambiaste el motor o entradas de Frame Gen. Guarda y reinicia el juego para aplicarlo.";
+        st.isWarn = true;
+        return st;
+    }
+    if (IsFgSwitchOn())
+    {
+        st.chipText = "En espera";
+        st.compactText = "En espera";
+        st.tooltip = "Activar FG está encendido, pero el juego aún no ha activado o enviado fotogramas de FG.";
+        st.isWarn = true;
+        return st;
+    }
+    st.chipText = "Apagado";
+    st.compactText = "Apagado";
+    st.tooltip = "Frame Generation desactivado en la sesión actual.";
+    return st;
+}
+
 int DetectDisplayRefreshHz()
 {
     DEVMODEW dm {};
@@ -849,7 +995,6 @@ void RenderHeader(const PunkHud::TelemetryFrame& tel, bool* isVisible)
         LoadGeometryFromConfig();
         g_dirty = false;
         g_restartPending = false;
-        g_pendingUpscalerIdx = -1;
         g_pendingRrEngineIdx = -1;
         g_nrPendingSliders.clear();
         PunkWidgets::ShowToast("Cambios revertidos desde OptiScaler.ini");
@@ -1064,28 +1209,25 @@ void RenderTabResumen(const PunkHud::TelemetryFrame& tel)
             ImGui::PopStyleColor();
         }
 
-        static constexpr const char* kUpNames[] = { "FSR 4 / 3.1 (FFX)", "XeSS", "FSR 2.2", "FSR 2.1.2", "DLSS",
-                                                    "OpenSR (DLSS AMD)" };
-        static constexpr Upscaler kUpVals[] = { Upscaler::FFX,   Upscaler::XeSS, Upscaler::FSR22,
-                                                Upscaler::FSR21, Upscaler::DLSS, Upscaler::OpenSr };
-        if (g_pendingUpscalerIdx < 0 || g_pendingUpscalerIdx >= 6)
-        {
-            const Upscaler cur =
-                cfg->OpenSrEnabled.value_or_default() ? Upscaler::OpenSr : cfg->Dx12Upscaler.value_or_default();
-            g_pendingUpscalerIdx = 0;
-            for (int i = 0; i < 6; ++i)
-                if (kUpVals[i] == cur)
-                    g_pendingUpscalerIdx = i;
-        }
-
         const float pct = (tel.displayW > 0 && tel.renderW > 0)
                               ? (static_cast<float>(tel.renderW) * 100.0f / static_cast<float>(tel.displayW))
                               : 0.0f;
-        char scaleBuf[32];
+        char scaleBuf[64];
+        const char* ffxVarShort = (GetConfiguredUpscaler() == Upscaler::FFX) ? GetActiveFfxVariantShortLabel() : nullptr;
         if (pct > 1.0f)
-            std::snprintf(scaleBuf, sizeof(scaleBuf), "%.0f%%", pct);
+        {
+            if (!tel.rrActive && ffxVarShort != nullptr)
+                std::snprintf(scaleBuf, sizeof(scaleBuf), "%.0f%% · %s", pct, ffxVarShort);
+            else
+                std::snprintf(scaleBuf, sizeof(scaleBuf), "%.0f%%", pct);
+        }
         else
-            std::snprintf(scaleBuf, sizeof(scaleBuf), "—");
+        {
+            if (!tel.rrActive && ffxVarShort != nullptr)
+                std::snprintf(scaleBuf, sizeof(scaleBuf), "— · %s", ffxVarShort);
+            else
+                std::snprintf(scaleBuf, sizeof(scaleBuf), "—");
+        }
 
         if (tel.rrActive)
         {
@@ -1097,35 +1239,15 @@ void RenderTabResumen(const PunkHud::TelemetryFrame& tel)
         {
             if (!g_diskCache.scanned)
                 RefreshDiskAvailabilityCache();
-            const bool openSrAvail = g_diskCache.openSrUsable || cfg->OpenSrEnabled.value_or_default() ||
-                                     (state.currentFeature != nullptr &&
-                                      state.currentFeature->GetUpscalerType() == Upscaler::OpenSr);
-            const char* openSrTip = (!openSrAvail && !g_diskCache.openSrReason.empty())
-                                        ? g_diskCache.openSrReason.c_str()
-                                        : "Ejecuta los pesos reales de nvngx_dlss.dll en AMD RDNA 4.";
-            const std::array<PunkWidgets::RichComboItem, 6> dockUpItems = {{
-                { "FSR 4 / 3.1 (FFX)", nullptr, "AMD FidelityFX Super Resolution 4 (FP8 en RDNA 4) o FSR 3.1.", true },
-                { "XeSS", nullptr, "Intel Xe Super Sampling 2.0.", true },
-                { "FSR 2.2", nullptr, "AMD FSR 2.2.1 temporal clásico.", true },
-                { "FSR 2.1.2", nullptr, "AMD FSR 2.1.2 legado.", true },
-                { "DLSS", nullptr, "Passthrough directo a nvngx_dlss.dll / NeuralHub 0.9.0.", true },
-                { "OpenSR (DLSS AMD)", openSrAvail ? nullptr : "No disp.", openSrTip, openSrAvail },
-            }};
-            const float cmbW = (std::max)(90.0f, ImGui::GetContentRegionAvail().x - 64.0f);
-            PunkWidgets::RichComboInline("##DockUp", &g_pendingUpscalerIdx, dockUpItems.data(), 6, cmbW, false,
-                                         "Selecciona el escalador DX12 y pulsa Aplicar para recrear el contexto.",
-                                         false);
-            ImGui::SameLine(0.0f, 4.0f);
-            if (PunkWidgets::AccentButton("Aplicar##DockUp", ImVec2(60.0f, 0.0f)))
+            int curUpIdx = GetConfiguredUpscalerIndex();
+            const auto dockUpItems = BuildUpscalerComboItems(false);
+            const float cmbW = (std::max)(120.0f, ImGui::GetContentRegionAvail().x);
+            if (PunkWidgets::RichComboInline("##DockUp", &curUpIdx, dockUpItems.data(),
+                                             static_cast<int>(dockUpItems.size()), cmbW, false,
+                                             "Tecnología de superresolución DX12 (mismo selector que Escalado). Cambia al seleccionar.",
+                                             false))
             {
-                g_pendingUpscalerIdx = std::clamp(g_pendingUpscalerIdx, 0, 5);
-                const Upscaler target = kUpVals[g_pendingUpscalerIdx];
-                cfg->Dx12Upscaler = target;
-                cfg->OpenSrEnabled = (target == Upscaler::OpenSr);
-                state.newBackend = target;
-                MarkAllBackendsChanged();
-                MarkDirty();
-                PunkWidgets::ShowToast(std::string("Escalador → ") + kUpNames[g_pendingUpscalerIdx]);
+                ApplyUpscalerSelection(curUpIdx, false);
             }
             PunkWidgets::KeyValueRow("Escala interna", scaleBuf);
         }
@@ -1136,13 +1258,15 @@ void RenderTabResumen(const PunkHud::TelemetryFrame& tel)
     ImGui::TableSetColumnIndex(1);
     {
         PunkWidgets::PushDimIfCleanView();
+        const FgUiStatus fgSt = ResolveFgUiStatus(tel);
         ImGui::PushStyleColor(ImGuiCol_Text, pal.textSec);
         ImGui::TextUnformatted("Frame Gen");
         ImGui::PopStyleColor();
-        SameLineRight(ImGui::CalcTextSize(tel.fgActive ? tel.fgLabel.c_str() : "Apagado").x);
-        ImGui::PushStyleColor(ImGuiCol_Text, tel.fgActive ? pal.text : pal.textSec);
-        ImGui::TextUnformatted(tel.fgActive ? tel.fgLabel.c_str() : "Apagado");
+        SameLineRight(ImGui::CalcTextSize(fgSt.compactText.c_str()).x);
+        ImGui::PushStyleColor(ImGuiCol_Text, fgSt.isLive ? pal.text : (fgSt.isWarn ? pal.statusWarn : pal.textSec));
+        ImGui::TextUnformatted(fgSt.compactText.c_str());
         ImGui::PopStyleColor();
+        PunkWidgets::ItemTooltip(fgSt.tooltip);
 
         bool fgOn = IsFgSwitchOn();
         if (PunkWidgets::ToggleRow("Activar FG", &fgOn, false, "Activa o desactiva la generación de fotogramas en vivo"))
@@ -1278,12 +1402,17 @@ void RenderTabResumen(const PunkHud::TelemetryFrame& tel)
     // --- Columna 3: Ajustes rápidos útiles (Nitidez + Tope FPS/VRR + HUD rápido) ---
     ImGui::TableSetColumnIndex(2);
     {
-        // 1. Slider Nitidez con Vista Limpia
+        // 1. Slider Nitidez con Vista Limpia (honesto con RcasEnabled / OverrideSharpness)
+        const bool sharpPassOn = cfg->RcasEnabled.value_or_default() || cfg->OverrideSharpness.value_or_default();
         float sharpPct = cfg->Sharpness.value_or_default() * 100.0f;
-        if (PunkWidgets::SliderFloatRow("Nitidez", &sharpPct, 0.0f, 100.0f, 40.0f, "%.0f%%", true, false,
-                                        "Ajuste de nitidez en vivo (doble clic o clic derecho para restablecer a 40%)"))
+        if (PunkWidgets::SliderFloatRow(
+                sharpPassOn ? "Nitidez" : "Nitidez (Off)", &sharpPct, 0.0f, 100.0f, 40.0f, "%.0f%%", true, false,
+                sharpPassOn
+                    ? "Ajuste de nitidez en vivo (doble clic o clic derecho para restablecer a 40%)."
+                    : "El pase de nitidez está apagado. Arrastrar este slider lo activa automáticamente."))
         {
             cfg->OverrideSharpness = true;
+            cfg->RcasEnabled = true;
             cfg->Sharpness = std::clamp(sharpPct / 100.0f, 0.0f, 1.0f);
             MarkDirty();
         }
@@ -1416,10 +1545,8 @@ void RenderTabResumen(const PunkHud::TelemetryFrame& tel)
             ImGui::PushStyleColor(ImGuiCol_Text, pal.textSec);
             if (tel.fgActive)
                 ImGui::Text("%.1f ms salida", tel.frametimeMs);
-            else if (hw.vramValid)
-                ImGui::Text("VRAM %.1f/%.0fG", hw.vramUsedGb, hw.vramBudgetGb);
             else
-                ImGui::TextUnformatted("VRAM —");
+                ImGui::TextUnformatted("1× (sin FG)");
             ImGui::PopStyleColor();
 
             ImGui::TableSetColumnIndex(2);
@@ -1506,72 +1633,22 @@ void RenderTabEscalado(const PunkHud::TelemetryFrame& tel)
         std::snprintf(resRight, sizeof(resRight), "Sin contexto activo");
     PunkWidgets::SectionHeader("Motor de escalado", resRight);
 
-    static constexpr const char* kUpNames[] = { "FSR 4 / 3.1", "XeSS", "FSR 2.2", "FSR 2.1.2", "DLSS",
-                                                "OpenSR (DLSS en AMD)" };
-    static constexpr const char* kUpSubs[] = { "FFX 4.1 / 3.1",  "Intel XeSS 2.0", "FidelityFX 2.2",
-                                               "FidelityFX 2.1", "NVIDIA NGX",     "Presets K / L / M" };
-    static constexpr const char* kUpTips[] = {
-        "AMD FidelityFX Super Resolution 4 (FP8 en RDNA 4) o FSR 3.1.3 según el proveedor seleccionado abajo.",
-        "Intel Xe Super Sampling 2.0 (DP4a en GPU AMD/NVIDIA o XMX en Intel Arc).",
-        "AMD FSR 2.2.1 temporal clásico. Útil si un motor presenta artefactos con FSR 3.1/4.",
-        "AMD FSR 2.1.2 legado para máxima compatibilidad en juegos antiguos.",
-        "Passthrough directo a nvngx_dlss.dll (en AMD usa NeuralHub 0.9.0 si está instalado).",
-        "Ejecuta los pesos reales de nvngx_dlss.dll en GPU AMD RDNA 4 mediante OpenSrRuntime.dll (Presets K, L, M)."
-    };
-    static constexpr Upscaler kUpVals[] = { Upscaler::FFX,   Upscaler::XeSS, Upscaler::FSR22,
-                                            Upscaler::FSR21, Upscaler::DLSS, Upscaler::OpenSr };
-    const Upscaler curUp = cfg->OpenSrEnabled.value_or_default() ? Upscaler::OpenSr : cfg->Dx12Upscaler.value_or_default();
-    if (g_pendingUpscalerIdx < 0 || g_pendingUpscalerIdx >= 6)
-    {
-        g_pendingUpscalerIdx = 0;
-        for (int i = 0; i < 6; ++i)
-            if (kUpVals[i] == curUp)
-                g_pendingUpscalerIdx = i;
-    }
+    const Upscaler curUp = GetConfiguredUpscaler();
 
     auto renderSrSelectorAndEngineSettings = [&]()
     {
-        const bool openSrOk = g_diskCache.openSrUsable || (curUp == Upscaler::OpenSr) ||
-                              (state.currentFeature != nullptr &&
-                               state.currentFeature->GetUpscalerType() == Upscaler::OpenSr);
-        const std::string& openSrReason = g_diskCache.openSrReason;
-
         {
-            std::array<PunkWidgets::RichComboItem, 6> upItems {};
-            int curUpIdx = 0;
-            for (int i = 0; i < 6; ++i)
-            {
-                if (kUpVals[i] == curUp)
-                    curUpIdx = i;
-                const bool isOpenSr = (kUpVals[i] == Upscaler::OpenSr);
-                const bool itemEnabled = !isOpenSr || openSrOk;
-                const char* sub = (isOpenSr && !itemEnabled) ? "No disp." : kUpSubs[i];
-                const char* tip = (isOpenSr && !itemEnabled && !openSrReason.empty()) ? openSrReason.c_str() : kUpTips[i];
-                upItems[i] = { kUpNames[i], sub, tip, itemEnabled };
-            }
+            int curUpIdx = GetConfiguredUpscalerIndex();
+            const auto upItems = BuildUpscalerComboItems(true);
             if (PunkWidgets::RichComboRow(tel.rrActive ? "Escalador DX12 (respaldo)" : "Escalador DX12", &curUpIdx,
-                                          upItems.data(), 6, 250.0f, false,
+                                          upItems.data(), static_cast<int>(upItems.size()), 250.0f, false,
                                           tel.rrActive
                                               ? "Escalador de respaldo que se usará cuando apagues Ray Reconstruction. "
                                                 "No interrumpe OpenRR mientras RR siga activo."
                                               : "Tecnología de superresolución activa en DirectX 12. Cambia al seleccionar.",
                                           false, true))
             {
-                g_pendingUpscalerIdx = curUpIdx;
-                const Upscaler picked = kUpVals[curUpIdx];
-                cfg->Dx12Upscaler = picked;
-                cfg->OpenSrEnabled = (picked == Upscaler::OpenSr);
-                if (!tel.rrActive)
-                {
-                    state.newBackend = picked;
-                    MarkAllBackendsChanged();
-                    PunkWidgets::ShowToast(std::string("Escalador → ") + kUpNames[curUpIdx]);
-                }
-                else
-                {
-                    PunkWidgets::ShowToast(std::string("Escalador de respaldo → ") + kUpNames[curUpIdx]);
-                }
-                MarkDirty();
+                ApplyUpscalerSelection(curUpIdx, tel.rrActive);
             }
         }
 
@@ -1579,8 +1656,7 @@ void RenderTabEscalado(const PunkHud::TelemetryFrame& tel)
         {
             if (ImGui::Button("Recrear contexto de escalado"))
             {
-                state.newBackend =
-                    cfg->OpenSrEnabled.value_or_default() ? Upscaler::OpenSr : cfg->Dx12Upscaler.value_or_default();
+                state.newBackend = GetConfiguredUpscaler();
                 MarkAllBackendsChanged();
                 PunkWidgets::ShowToast("Recreando contexto de escalado");
             }
@@ -1738,17 +1814,20 @@ void RenderTabEscalado(const PunkHud::TelemetryFrame& tel)
                 MarkDirty();
             }
 
-            bool dbgView = cfg->FsrDebugView.value_or_default();
-            if (PunkWidgets::ToggleRow("Vista de depuración (Debug View)", &dbgView))
+            if (ImGui::CollapsingHeader("Depuración FSR 4"))
             {
-                cfg->FsrDebugView = dbgView;
-                MarkDirty();
-            }
-            bool wm = cfg->Fsr4EnableWatermark.value_or_default();
-            if (PunkWidgets::ToggleRow("Marca de agua FSR 4", &wm))
-            {
-                cfg->Fsr4EnableWatermark = wm;
-                MarkDirty();
+                bool dbgView = cfg->FsrDebugView.value_or_default();
+                if (PunkWidgets::ToggleRow("Vista de depuración (Debug View)", &dbgView))
+                {
+                    cfg->FsrDebugView = dbgView;
+                    MarkDirty();
+                }
+                bool wm = cfg->Fsr4EnableWatermark.value_or_default();
+                if (PunkWidgets::ToggleRow("Marca de agua FSR 4", &wm))
+                {
+                    cfg->Fsr4EnableWatermark = wm;
+                    MarkDirty();
+                }
             }
         }
         else if (curUp == Upscaler::DLSS && gpu.vendorId != VendorId::Nvidia && g_diskCache.neuralHubSupportsNativeD3d12Nr)
@@ -1809,65 +1888,70 @@ void RenderTabEscalado(const PunkHud::TelemetryFrame& tel)
     PunkWidgets::SectionHeader("Nitidez y MIP Bias",
                                tel.rrActive ? ("Aplica sobre " + tel.rrLabel).c_str() : nullptr);
 
-    static constexpr const char* kSharpShaders[] = { "RCAS (AMD)", "Depth Aware", "Depth Aware (DAS)", "BaBa Neural",
-                                                     "OptiSharpen (D10)" };
-    int shaderIdx = std::clamp(static_cast<int>(cfg->SharpnessShader.value_or_default()), 0, 4);
-    if (PunkWidgets::ComboRow("Algoritmo de nitidez", &shaderIdx, kSharpShaders, 5, 230.0f, false,
-                              "Selecciona el pase de nitidez: RCAS clásico, Depth Aware, BaBa Neural u OptiSharpen Crisp-D10."))
+    bool rcasOn = cfg->RcasEnabled.value_or_default();
+    if (PunkWidgets::ToggleRow("Activar pase de nitidez", &rcasOn, false,
+                               "Ejecuta el shader de nitidez post-escalado seleccionado abajo (RCAS, Depth Aware, BaBa Neural u OptiSharpen)."))
     {
-        cfg->SharpnessShader = static_cast<SharpenShader>(shaderIdx);
+        cfg->RcasEnabled = rcasOn;
         MarkDirty();
     }
 
-    if (cfg->SharpnessShader.value_or_default() == SharpenShader::OptiSharpen)
-    {
-        static constexpr const char* kOptiModels[] = { "Natural (FP32)", "Crisp (FP32)", "Natural (FP16)",
-                                                       "Crisp (FP16 · Rec.)" };
-        int optiModelIdx = std::clamp(cfg->OptiSharpenModel.value_or_default(), 0, 3);
-        if (PunkWidgets::ComboRow("Modelo OptiSharpen", &optiModelIdx, kOptiModels, 4, 210.0f, false,
-                                  "Crisp-D10 FP16 empaquetado ofrece máxima nitidez con mínimo coste en RDNA 4."))
-        {
-            cfg->OptiSharpenModel = optiModelIdx;
-            MarkDirty();
-        }
-        static constexpr const char* kOptiDbg[] = { "Normal", "Mapa de nitidez", "Magnitud de cambio" };
-        int optiDbgIdx = std::clamp(cfg->OptiSharpenDebugView.value_or_default(), 0, 2);
-        if (PunkWidgets::ComboRow("Vista debug OptiSharpen", &optiDbgIdx, kOptiDbg, 3, 210.0f))
-        {
-            cfg->OptiSharpenDebugView = optiDbgIdx;
-            MarkDirty();
-        }
-    }
-    else if (cfg->SharpnessShader.value_or_default() == SharpenShader::BabaNeural)
-    {
-        static constexpr const char* kBabaModels[] = { "Modelo A (Estándar)", "Modelo B (Bordes)" };
-        int babaModelIdx = std::clamp(cfg->BabaNeuralModel.value_or_default(), 0, 1);
-        if (PunkWidgets::ComboRow("Modelo BaBa Neural", &babaModelIdx, kBabaModels, 2, 210.0f))
-        {
-            cfg->BabaNeuralModel = babaModelIdx;
-            MarkDirty();
-        }
-        float edgeResp = cfg->BabaNeuralEdgeResponse.value_or_default();
-        if (PunkWidgets::SliderFloatRow("Respuesta de bordes", &edgeResp, -1.0f, 1.0f, 0.0f, "%+.2f", true, false,
-                                        "-1.0 suaviza bordes, +1.0 los realza"))
-        {
-            cfg->BabaNeuralEdgeResponse = edgeResp;
-            MarkDirty();
-        }
-    }
-
     bool ovSharp = cfg->OverrideSharpness.value_or_default();
-    if (PunkWidgets::ToggleRow("Sobrescribir nitidez del juego", &ovSharp))
+    if (PunkWidgets::ToggleRow("Sobrescribir nitidez del juego", &ovSharp, false,
+                               "Reemplaza el valor de nitidez que envía el juego por el deslizador de intensidad."))
     {
         cfg->OverrideSharpness = ovSharp;
         MarkDirty();
     }
 
-    bool rcasOn = cfg->RcasEnabled.value_or_default();
-    if (PunkWidgets::ToggleRow("Activar pase de nitidez", &rcasOn))
+    if (rcasOn)
     {
-        cfg->RcasEnabled = rcasOn;
-        MarkDirty();
+        static constexpr const char* kSharpShaders[] = { "RCAS (AMD)", "Depth Aware", "Depth Aware (DAS)",
+                                                         "BaBa Neural", "OptiSharpen (D10)" };
+        int shaderIdx = std::clamp(static_cast<int>(cfg->SharpnessShader.value_or_default()), 0, 4);
+        if (PunkWidgets::ComboRow("Algoritmo de nitidez", &shaderIdx, kSharpShaders, 5, 230.0f, false,
+                                  "Selecciona el pase de nitidez: RCAS clásico, Depth Aware, BaBa Neural u OptiSharpen Crisp-D10."))
+        {
+            cfg->SharpnessShader = static_cast<SharpenShader>(shaderIdx);
+            MarkDirty();
+        }
+
+        if (cfg->SharpnessShader.value_or_default() == SharpenShader::OptiSharpen)
+        {
+            static constexpr const char* kOptiModels[] = { "Natural (FP32)", "Crisp (FP32)", "Natural (FP16)",
+                                                           "Crisp (FP16 · Rec.)" };
+            int optiModelIdx = std::clamp(cfg->OptiSharpenModel.value_or_default(), 0, 3);
+            if (PunkWidgets::ComboRow("Modelo OptiSharpen", &optiModelIdx, kOptiModels, 4, 210.0f, false,
+                                      "Crisp-D10 FP16 empaquetado ofrece máxima nitidez con mínimo coste en RDNA 4."))
+            {
+                cfg->OptiSharpenModel = optiModelIdx;
+                MarkDirty();
+            }
+            static constexpr const char* kOptiDbg[] = { "Normal", "Mapa de nitidez", "Magnitud de cambio" };
+            int optiDbgIdx = std::clamp(cfg->OptiSharpenDebugView.value_or_default(), 0, 2);
+            if (PunkWidgets::ComboRow("Vista debug OptiSharpen", &optiDbgIdx, kOptiDbg, 3, 210.0f))
+            {
+                cfg->OptiSharpenDebugView = optiDbgIdx;
+                MarkDirty();
+            }
+        }
+        else if (cfg->SharpnessShader.value_or_default() == SharpenShader::BabaNeural)
+        {
+            static constexpr const char* kBabaModels[] = { "Modelo A (Estándar)", "Modelo B (Bordes)" };
+            int babaModelIdx = std::clamp(cfg->BabaNeuralModel.value_or_default(), 0, 1);
+            if (PunkWidgets::ComboRow("Modelo BaBa Neural", &babaModelIdx, kBabaModels, 2, 210.0f))
+            {
+                cfg->BabaNeuralModel = babaModelIdx;
+                MarkDirty();
+            }
+            float edgeResp = cfg->BabaNeuralEdgeResponse.value_or_default();
+            if (PunkWidgets::SliderFloatRow("Respuesta de bordes", &edgeResp, -1.0f, 1.0f, 0.0f, "%+.2f", true, false,
+                                            "-1.0 suaviza bordes, +1.0 los realza"))
+            {
+                cfg->BabaNeuralEdgeResponse = edgeResp;
+                MarkDirty();
+            }
+        }
     }
 
     PunkWidgets::PopDimIfCleanView();
@@ -1942,7 +2026,7 @@ void RenderTabEscalado(const PunkHud::TelemetryFrame& tel)
         if (PunkWidgets::AccentButton("Aplicar OS"))
         {
             cfg->OutputScalingMultiplier = g_pendingOsRatio;
-            state.newBackend = cfg->Dx12Upscaler.value_or_default();
+            state.newBackend = GetConfiguredUpscaler();
             MarkAllBackendsChanged();
             MarkDirty();
             PunkWidgets::ShowToast("Output Scaling aplicado");
@@ -2011,15 +2095,10 @@ void RenderTabFrameGen(const PunkHud::TelemetryFrame& tel, double nowMs)
     PunkWidgets::PushDimIfCleanView();
 
     // --- Motor de Frame Generation ---
-    char fgStatusRight[64];
-    if (tel.fgActive)
-        std::snprintf(fgStatusRight, sizeof(fgStatusRight), "ON %d× · %s", tel.fgMultiplier, tel.fgLabel.c_str());
-    else
-        std::snprintf(fgStatusRight, sizeof(fgStatusRight), "Apagado");
+    const FgUiStatus fgSt = ResolveFgUiStatus(tel);
+    const ImVec4 fgChipCol = fgSt.isLive ? pal.statusOk : (fgSt.isWarn ? pal.statusWarn : pal.statusOff);
     PunkWidgets::SectionHeaderWithChip(
-        "Motor de Frame Generation", fgStatusRight, tel.fgActive ? pal.statusOk : pal.statusOff, tel.fgActive,
-        tel.fgActive ? "Frame Generation activo en tiempo real en esta sesión."
-                     : "Frame Generation inactivo en la sesión actual.");
+        "Motor de Frame Generation", fgSt.chipText.c_str(), fgChipCol, fgSt.isLive || fgSt.isWarn, fgSt.tooltip);
 
     if (cfg->ForceXeLL.value_or_default() || cfg->FGInput.value_or_default() == FGInput::ForceXeLL)
     {
@@ -3113,13 +3192,39 @@ void RenderTabFrameGen(const PunkHud::TelemetryFrame& tel, double nowMs)
         PunkWidgets::PushDimIfCleanView();
     }
 
-    RenderVsyncSection();
-
-    // Opciones de HUD / compatibilidad FG (filtradas por motor activo salvo modo legacy)
+    // Opciones de HUD, pacing y compatibilidad FG (filtradas por motor activo salvo modo legacy)
+    ImGui::Spacing();
     if (ImGui::CollapsingHeader("Opciones avanzadas de Frame Gen"))
     {
         if (usesNvngxInput || showNvngxSelector || g_showLegacyFg)
         {
+            const auto gbVer = Nvngx_FG::extraVersion();
+            const auto activeNvx = (state.activeFgNvngx != FGNvngxReplacement::None)
+                                       ? state.activeFgNvngx
+                                       : cfg->FGNvngxReplacement.value_or_default();
+            const bool isDlssEnabler = (activeNvx == FGNvngxReplacement::Arturs ||
+                                        activeNvx == FGNvngxReplacement::Combo || gbVer.major > 0 || gbVer.minor > 0);
+            if (isDlssEnabler || g_showLegacyFg)
+            {
+                char gbBuf[64];
+                if (gbVer.major > 0 || gbVer.minor > 0)
+                    std::snprintf(gbBuf, sizeof(gbBuf), "Ghostbuster v%u.%u (activo)", gbVer.major, gbVer.minor);
+                else
+                    std::snprintf(gbBuf, sizeof(gbBuf), "Solo con DLSS Enabler");
+                PunkWidgets::KeyValueRow("Anti-Ghosting", gbBuf, (gbVer.major > 0) ? &pal.statusOk : &pal.textMut);
+
+                bool ignoreUi = (cfg->NvngxFGDispatchFlags.value_or_default() & 0x10000000u) != 0;
+                if (PunkWidgets::ToggleRow(
+                        "Ghostbuster: ignorar textura UI", &ignoreUi, !isDlssEnabler,
+                        "Flag 0x10000000 para reducir ghosting en elementos de interfaz con DLSS Enabler."))
+                {
+                    uint32_t fl = cfg->NvngxFGDispatchFlags.value_or_default();
+                    fl = ignoreUi ? (fl | 0x10000000u) : (fl & ~0x10000000u);
+                    cfg->NvngxFGDispatchFlags = fl;
+                    MarkDirty();
+                }
+            }
+
             bool skipHudFixup = cfg->NvngxFGSkipHudlessFixup.value_or_default();
             if (PunkWidgets::ToggleRow(
                     "Omitir HudCopy fixup (NvngxFG · opt. Cyberpunk)", &skipHudFixup, false,
@@ -3139,6 +3244,13 @@ void RenderTabFrameGen(const PunkHud::TelemetryFrame& tel, double nowMs)
             if (PunkWidgets::ToggleRow("Desactivar HUDless (NvngxFG)", &disHudless))
             {
                 cfg->NvngxFGDisableHudless = disHudless;
+                MarkDirty();
+            }
+            bool disFlip = cfg->DisableFlipMetering.value_or_default();
+            if (PunkWidgets::ToggleRow("Desactivar Flip Metering (NVAPI)", &disFlip, false,
+                                       "Desactiva el medidor de pacing de presentación NVAPI en DLSS-G."))
+            {
+                cfg->DisableFlipMetering = disFlip;
                 MarkDirty();
             }
         }
@@ -3182,6 +3294,12 @@ void RenderTabFrameGen(const PunkHud::TelemetryFrame& tel, double nowMs)
                 cfg->FGAsync = fgAsync;
                 MarkDirty(true);
             }
+            bool fptOn = cfg->FGFramePacingTuning.value_or_default();
+            if (PunkWidgets::ToggleRow("Frame Pacing Tuning (FSR FG)", &fptOn))
+            {
+                cfg->FGFramePacingTuning = fptOn;
+                MarkDirty();
+            }
         }
         if (showOptiFgAdv)
         {
@@ -3199,6 +3317,12 @@ void RenderTabFrameGen(const PunkHud::TelemetryFrame& tel, double nowMs)
             {
                 cfg->FGXeFGUnlockEnabled = xeUnlock;
                 MarkDirty(true);
+            }
+            bool xePace = cfg->FGXeFGExtraPacing.value_or_default();
+            if (PunkWidgets::ToggleRow("Extra Pacing (XeSS FG)", &xePace))
+            {
+                cfg->FGXeFGExtraPacing = xePace;
+                MarkDirty();
             }
         }
         if (!usesNvngxInput || g_showLegacyFg)
@@ -3224,146 +3348,152 @@ void RenderTabFrameGen(const PunkHud::TelemetryFrame& tel, double nowMs)
         }
     }
 
-    // --- Medidor real de coste de Frame Gen (ventana en segundos) ---
-    int benchSec = cfg->PunkFgBenchSeconds.value_or_default();
-    int durIdx = (benchSec >= 5) ? 1 : 0;
-    PunkWidgets::SectionHeader("Medidor de coste real de FG (captura por segundos)");
-
-    static constexpr const char* kDurLabels[] = { "3 s", "5 s" };
-    ImGui::AlignTextToFramePadding();
-    ImGui::PushStyleColor(ImGuiCol_Text, pal.textSec);
-    ImGui::TextUnformatted("Ventana");
-    ImGui::PopStyleColor();
-    ImGui::SameLine(0.0f, 8.0f);
-    if (PunkWidgets::Segmented("##BenchDur", &durIdx, kDurLabels, 2))
+    // --- Medidor real de coste de Frame Gen (colapsable cuando está vacío) ---
     {
-        benchSec = (durIdx == 1) ? 5 : 3;
-        cfg->PunkFgBenchSeconds = benchSec;
-        MarkDirty();
-    }
+        const auto phase = PunkFgBench::Phase();
+        const bool busy = (phase != PunkFgBench::CapturePhase::Idle);
+        const bool hasCmp = PunkFgBench::HasComparison();
+        const bool hasAnyRes = PunkFgBench::BaseResult().valid || PunkFgBench::FgResult().valid;
+        const ImGuiTreeNodeFlags benchFlags = (busy || hasAnyRes) ? ImGuiTreeNodeFlags_DefaultOpen : 0;
 
-    const auto phase = PunkFgBench::Phase();
-    const bool busy = (phase != PunkFgBench::CapturePhase::Idle);
-
-    ImGui::SameLine(0.0f, 12.0f);
-    if (busy)
-        ImGui::BeginDisabled();
-    if (ImGui::Button("Capturar base (sin FG)"))
-        PunkFgBench::StartBaseCapture(nowMs, benchSec);
-    ImGui::SameLine(0.0f, 6.0f);
-    if (PunkWidgets::AccentButton("Capturar con FG"))
-        PunkFgBench::StartFgCapture(nowMs, benchSec);
-    if (busy)
-        ImGui::EndDisabled();
-
-    if (busy)
-    {
-        ImGui::SameLine(0.0f, 6.0f);
-        if (ImGui::Button("Cancelar"))
-            PunkFgBench::Cancel();
-    }
-    else if (PunkFgBench::BaseResult().valid || PunkFgBench::FgResult().valid)
-    {
-        ImGui::SameLine(0.0f, 6.0f);
-        if (ImGui::Button("Limpiar"))
-            PunkFgBench::Clear();
-    }
-
-    if (busy)
-    {
-        const float prog = PunkFgBench::Progress(nowMs);
-        const char* pLabel =
-            (phase == PunkFgBench::CapturePhase::CapturingBase) ? "Midiendo sin FG..." : "Midiendo con FG...";
-        ImGui::PushStyleColor(ImGuiCol_PlotHistogram, pal.accentUi);
-        ImGui::ProgressBar(prog, ImVec2(-1.0f, 16.0f), pLabel);
-        ImGui::PopStyleColor();
-    }
-
-    const auto& bRes = PunkFgBench::BaseResult();
-    const auto& fRes = PunkFgBench::FgResult();
-    const bool hasCmp = PunkFgBench::HasComparison();
-
-    if (!bRes.valid && !fRes.valid && !busy)
-    {
-        ImGui::PushStyleColor(ImGuiCol_Text, pal.textSec);
-        ImGui::TextUnformatted("1. Captura la base con FG apagado  ·  2. Activa FG y captura de nuevo");
-        ImGui::PopStyleColor();
-    }
-
-    if (ImGui::BeginTable("##FgBenchTbl", 4,
-                          ImGuiTableFlags_BordersOuter | ImGuiTableFlags_BordersInnerH |
-                              ImGuiTableFlags_SizingStretchProp))
-    {
-        ImGui::TableSetupColumn("Métrica", ImGuiTableColumnFlags_WidthStretch, 1.35f);
-        ImGui::TableSetupColumn("Sin FG", ImGuiTableColumnFlags_WidthStretch, 0.95f);
-        ImGui::TableSetupColumn(fRes.valid ? (std::string("Con FG (") + std::to_string(fRes.multiplier) + "×)").c_str()
-                                           : "Con FG",
-                                ImGuiTableColumnFlags_WidthStretch, 1.05f);
-        ImGui::TableSetupColumn("Delta real", ImGuiTableColumnFlags_WidthStretch, 1.20f);
-        ImGui::TableHeadersRow();
-
-        auto row = [](const char* name, const std::string& c1, const std::string& c2, const std::string& c3,
-                      const ImVec4* c3Col = nullptr)
+        if (ImGui::CollapsingHeader("Medidor de coste real de FG (captura por segundos)", benchFlags))
         {
-            ImGui::TableNextRow();
-            ImGui::TableSetColumnIndex(0);
-            ImGui::TextUnformatted(name);
-            ImGui::TableSetColumnIndex(1);
-            ImGui::TextUnformatted(c1.c_str());
-            ImGui::TableSetColumnIndex(2);
-            ImGui::TextUnformatted(c2.c_str());
-            ImGui::TableSetColumnIndex(3);
-            if (c3Col)
-                ImGui::PushStyleColor(ImGuiCol_Text, *c3Col);
-            ImGui::TextUnformatted(c3.c_str());
-            if (c3Col)
+            int benchSec = cfg->PunkFgBenchSeconds.value_or_default();
+            int durIdx = (benchSec >= 5) ? 1 : 0;
+
+            static constexpr const char* kDurLabels[] = { "3 s", "5 s" };
+            ImGui::AlignTextToFramePadding();
+            ImGui::PushStyleColor(ImGuiCol_Text, pal.textSec);
+            ImGui::TextUnformatted("Ventana");
+            ImGui::PopStyleColor();
+            ImGui::SameLine(0.0f, 8.0f);
+            if (PunkWidgets::Segmented("##BenchDur", &durIdx, kDurLabels, 2))
+            {
+                benchSec = (durIdx == 1) ? 5 : 3;
+                cfg->PunkFgBenchSeconds = benchSec;
+                MarkDirty();
+            }
+
+            ImGui::SameLine(0.0f, 12.0f);
+            if (busy)
+                ImGui::BeginDisabled();
+            if (ImGui::Button("Capturar base (sin FG)"))
+                PunkFgBench::StartBaseCapture(nowMs, benchSec);
+            ImGui::SameLine(0.0f, 6.0f);
+            if (PunkWidgets::AccentButton("Capturar con FG"))
+                PunkFgBench::StartFgCapture(nowMs, benchSec);
+            if (busy)
+                ImGui::EndDisabled();
+
+            if (busy)
+            {
+                ImGui::SameLine(0.0f, 6.0f);
+                if (ImGui::Button("Cancelar"))
+                    PunkFgBench::Cancel();
+            }
+            else if (hasAnyRes)
+            {
+                ImGui::SameLine(0.0f, 6.0f);
+                if (ImGui::Button("Limpiar"))
+                    PunkFgBench::Clear();
+            }
+
+            if (busy)
+            {
+                const float prog = PunkFgBench::Progress(nowMs);
+                const char* pLabel =
+                    (phase == PunkFgBench::CapturePhase::CapturingBase) ? "Midiendo sin FG..." : "Midiendo con FG...";
+                ImGui::PushStyleColor(ImGuiCol_PlotHistogram, pal.accentUi);
+                ImGui::ProgressBar(prog, ImVec2(-1.0f, 16.0f), pLabel);
                 ImGui::PopStyleColor();
-        };
+            }
 
-        auto fmtFps = [](bool ok, double v) -> std::string
-        {
-            if (!ok)
-                return "—";
-            char b[24];
-            std::snprintf(b, sizeof(b), "%.1f FPS", v);
-            return b;
-        };
-        auto fmtMs = [](bool ok, double v) -> std::string
-        {
-            if (!ok)
-                return "—";
-            char b[24];
-            std::snprintf(b, sizeof(b), "%.2f ms", v);
-            return b;
-        };
+            const auto& bRes = PunkFgBench::BaseResult();
+            const auto& fRes = PunkFgBench::FgResult();
 
-        std::string dBase = "—", dOut = "—", dMs = "—", dCost = "—";
-        if (hasCmp)
-        {
-            char buf[48];
-            std::snprintf(buf, sizeof(buf), "%+.1f FPS (%.1f%%)", PunkFgBench::BaseFpsDelta(),
-                          PunkFgBench::BaseFpsDeltaPct());
-            dBase = buf;
-            std::snprintf(buf, sizeof(buf), "%+.1f FPS", fRes.avgFps - bRes.avgFps);
-            dOut = buf;
-            std::snprintf(buf, sizeof(buf), "%+.2f ms", fRes.avgFrameMs - bRes.avgFrameMs);
-            dMs = buf;
-            std::snprintf(buf, sizeof(buf), "%+.2f ms/base", PunkFgBench::PassCostMs());
-            dCost = buf;
+            if (!bRes.valid && !fRes.valid && !busy)
+            {
+                ImGui::PushStyleColor(ImGuiCol_Text, pal.textSec);
+                ImGui::TextUnformatted("1. Captura la base con FG apagado  ·  2. Activa FG y captura de nuevo");
+                ImGui::PopStyleColor();
+            }
+
+            if (ImGui::BeginTable("##FgBenchTbl", 4,
+                                  ImGuiTableFlags_BordersOuter | ImGuiTableFlags_BordersInnerH |
+                                      ImGuiTableFlags_SizingStretchProp))
+            {
+                ImGui::TableSetupColumn("Métrica", ImGuiTableColumnFlags_WidthStretch, 1.35f);
+                ImGui::TableSetupColumn("Sin FG", ImGuiTableColumnFlags_WidthStretch, 0.95f);
+                ImGui::TableSetupColumn(
+                    fRes.valid ? (std::string("Con FG (") + std::to_string(fRes.multiplier) + "×)").c_str() : "Con FG",
+                    ImGuiTableColumnFlags_WidthStretch, 1.05f);
+                ImGui::TableSetupColumn("Delta real", ImGuiTableColumnFlags_WidthStretch, 1.20f);
+                ImGui::TableHeadersRow();
+
+                auto row = [](const char* name, const std::string& c1, const std::string& c2, const std::string& c3,
+                              const ImVec4* c3Col = nullptr)
+                {
+                    ImGui::TableNextRow();
+                    ImGui::TableSetColumnIndex(0);
+                    ImGui::TextUnformatted(name);
+                    ImGui::TableSetColumnIndex(1);
+                    ImGui::TextUnformatted(c1.c_str());
+                    ImGui::TableSetColumnIndex(2);
+                    ImGui::TextUnformatted(c2.c_str());
+                    ImGui::TableSetColumnIndex(3);
+                    if (c3Col)
+                        ImGui::PushStyleColor(ImGuiCol_Text, *c3Col);
+                    ImGui::TextUnformatted(c3.c_str());
+                    if (c3Col)
+                        ImGui::PopStyleColor();
+                };
+
+                auto fmtFps = [](bool ok, double v) -> std::string
+                {
+                    if (!ok)
+                        return "—";
+                    char b[24];
+                    std::snprintf(b, sizeof(b), "%.1f FPS", v);
+                    return b;
+                };
+                auto fmtMs = [](bool ok, double v) -> std::string
+                {
+                    if (!ok)
+                        return "—";
+                    char b[24];
+                    std::snprintf(b, sizeof(b), "%.2f ms", v);
+                    return b;
+                };
+
+                std::string dBase = "—", dOut = "—", dMs = "—", dCost = "—";
+                if (hasCmp)
+                {
+                    char buf[48];
+                    std::snprintf(buf, sizeof(buf), "%+.1f FPS (%.1f%%)", PunkFgBench::BaseFpsDelta(),
+                                  PunkFgBench::BaseFpsDeltaPct());
+                    dBase = buf;
+                    std::snprintf(buf, sizeof(buf), "%+.1f FPS", fRes.avgFps - bRes.avgFps);
+                    dOut = buf;
+                    std::snprintf(buf, sizeof(buf), "%+.2f ms", fRes.avgFrameMs - bRes.avgFrameMs);
+                    dMs = buf;
+                    std::snprintf(buf, sizeof(buf), "%+.2f ms/base", PunkFgBench::PassCostMs());
+                    dCost = buf;
+                }
+
+                row("FPS base", fmtFps(bRes.valid, bRes.avgFps), fmtFps(fRes.valid, fRes.baseFpsEst), dBase,
+                    hasCmp ? &pal.statusWarn : &pal.textMut);
+                row("FPS salida", fmtFps(bRes.valid, bRes.avgFps), fmtFps(fRes.valid, fRes.avgFps), dOut,
+                    hasCmp ? &pal.statusOk : &pal.textMut);
+                row("1% Low", fmtFps(bRes.valid, bRes.onePercentLowFps), fmtFps(fRes.valid, fRes.onePercentLowFps),
+                    "—", &pal.textMut);
+                row("Frametime medio", fmtMs(bRes.valid, bRes.avgFrameMs), fmtMs(fRes.valid, fRes.avgFrameMs), dMs,
+                    &pal.textSec);
+                row("Coste del pase FG", bRes.valid ? "0.00 ms" : "—", hasCmp ? dCost : "—", hasCmp ? dCost : "—",
+                    hasCmp ? &pal.accentText : &pal.textMut);
+
+                ImGui::EndTable();
+            }
         }
-
-        row("FPS base", fmtFps(bRes.valid, bRes.avgFps), fmtFps(fRes.valid, fRes.baseFpsEst), dBase,
-            hasCmp ? &pal.statusWarn : &pal.textMut);
-        row("FPS salida", fmtFps(bRes.valid, bRes.avgFps), fmtFps(fRes.valid, fRes.avgFps), dOut,
-            hasCmp ? &pal.statusOk : &pal.textMut);
-        row("1% Low", fmtFps(bRes.valid, bRes.onePercentLowFps), fmtFps(fRes.valid, fRes.onePercentLowFps), "—",
-            &pal.textMut);
-        row("Frametime medio", fmtMs(bRes.valid, bRes.avgFrameMs), fmtMs(fRes.valid, fRes.avgFrameMs), dMs,
-            &pal.textSec);
-        row("Coste del pase FG", bRes.valid ? "0.00 ms" : "—", hasCmp ? dCost : "—", hasCmp ? dCost : "—",
-            hasCmp ? &pal.accentText : &pal.textMut);
-
-        ImGui::EndTable();
     }
 
     PunkWidgets::PopDimIfCleanView();
@@ -3558,10 +3688,10 @@ void RenderTabRayRecon(const PunkHud::TelemetryFrame& tel)
     }
     ImGui::EndChild();
 
-    // --- Controles contextuales: OpenRR ---
-    if (g_pendingRrEngineIdx == 0 || g_pendingRrEngineIdx == 1)
+    auto renderOpenRrControls = [&](bool withSectionHeader)
     {
-        PunkWidgets::SectionHeader("OpenRR (D3D12 Direct / Vulkan)");
+        if (withSectionHeader)
+            PunkWidgets::SectionHeader("OpenRR (D3D12 Direct / Vulkan)");
 
         static constexpr const char* kVarLabels[] = { "Auto (0.1.7plus si existe)", "0.1.7plus (D3D12 ACO)",
                                                       "Oficial OpenNR (449 KB)" };
@@ -3651,12 +3781,12 @@ void RenderTabRayRecon(const PunkHud::TelemetryFrame& tel)
                 MarkDirty();
             }
         }
-    }
+    };
 
-    // --- Controles contextuales: AMDNR Ray Denoiser / FSR-RR 1.2 ---
-    if (g_pendingRrEngineIdx == 0 || g_pendingRrEngineIdx == 2 || g_pendingRrEngineIdx == 3)
+    auto renderFsrRrControls = [&](bool withSectionHeader)
     {
-        PunkWidgets::SectionHeader("FSR Ray Regeneration 1.2 / Denoiser");
+        if (withSectionHeader)
+            PunkWidgets::SectionHeader("FSR Ray Regeneration 1.2 / Denoiser");
 
         PunkWidgets::PopDimIfCleanView();
         float disoc = cfg->FfxDenoiserDisocThreshold.value_or_default();
@@ -3693,6 +3823,36 @@ void RenderTabRayRecon(const PunkHud::TelemetryFrame& tel)
             MarkDirty();
             PunkWidgets::ShowToast("Valores FSR-RR restablecidos");
         }
+    };
+
+    // --- Controles contextuales: en Automático solo expande el motor primario ---
+    if (g_pendingRrEngineIdx == 0)
+    {
+        const bool fsrRrIsLive = (state.currentFeature != nullptr &&
+                                  state.currentFeature->GetUpscalerType() == Upscaler::FSR_RR);
+        const bool openRrPrimary = !fsrRrIsLive && OpenNrRr::Reason().empty();
+        if (openRrPrimary)
+        {
+            renderOpenRrControls(true);
+            ImGui::Spacing();
+            if (ImGui::CollapsingHeader("Respaldo automático: FSR Ray Regeneration 1.2"))
+                renderFsrRrControls(false);
+        }
+        else
+        {
+            renderFsrRrControls(true);
+            ImGui::Spacing();
+            if (ImGui::CollapsingHeader("Respaldo automático: OpenRR (D3D12 / Vulkan)"))
+                renderOpenRrControls(false);
+        }
+    }
+    else if (g_pendingRrEngineIdx == 1)
+    {
+        renderOpenRrControls(true);
+    }
+    else if (g_pendingRrEngineIdx == 2 || g_pendingRrEngineIdx == 3)
+    {
+        renderFsrRrControls(true);
     }
 
     // --- Controles contextuales: WrongGPU RR (Model F) ---
@@ -4071,17 +4231,14 @@ void RenderTabNeural(float /*menuResScale*/)
             }
         }
 
-        // Modo Final Image: honesto — solo aplica cuando NO hay escalador / RR activo
+        // Modo Final Image: solo visible cuando NO hay escalador / RR activo
+        if (!hasActiveFeature)
         {
             bool finalImg = cfg->DlssNrPresent.value_or_default();
-            const char* fiTip =
-                hasActiveFeature
-                    ? "En esta sesión hay un escalador / Ray Reconstruction activo, así que Final Image NO interviene "
-                      "(el punto de ejecución de arriba manda). Solo aplica en juegos sin upscaler."
-                    : "Ejecuta Neural Rendering directamente en Present cuando el juego no usa escalado. Requiere reiniciar.";
-            if (PunkWidgets::ToggleRow(hasActiveFeature ? "Modo Final Image (solo sin escalador)"
-                                                        : "Modo Final Image (en Present)",
-                                       &finalImg, hasActiveFeature, fiTip, true))
+            if (PunkWidgets::ToggleRow(
+                    "Modo Final Image (en Present)", &finalImg, false,
+                    "Ejecuta Neural Rendering directamente en Present cuando el juego no usa escalado. Requiere reiniciar.",
+                    true))
             {
                 cfg->DlssNrPresent = finalImg;
                 MarkDirty(true);
@@ -4733,11 +4890,10 @@ void RenderTabNeural(float /*menuResScale*/)
 }
 
 // ============================================================================
-// PESTAÑA 6: LATENCIA (+ VRR CAP + ANTI-GHOSTING GHOSTBUSTER + FRAME PACING)
+// PESTAÑA 6: LATENCIA (+ LIMITADOR FPS / VRR + V-SYNC)
 // ============================================================================
 void RenderTabLatencia()
 {
-    const auto& pal = PunkTheme::Current();
     auto* cfg = Config::Instance();
 
     PunkWidgets::PushDimIfCleanView();
@@ -4834,47 +4990,7 @@ void RenderTabLatencia()
         PunkWidgets::ShowToast(std::string("Límite VRR aplicado: ") + std::to_string(static_cast<int>(vrrCap)) + " FPS");
     }
 
-    // --- Anti-Ghosting (Ghostbuster) y Frame Pacing ---
-    PunkWidgets::SectionHeader("Anti-Ghosting (Ghostbuster) y Frame Pacing");
-
-    const auto gbVer = Nvngx_FG::extraVersion();
-    char gbBuf[64];
-    if (gbVer.major > 0 || gbVer.minor > 0)
-        std::snprintf(gbBuf, sizeof(gbBuf), "Ghostbuster v%u.%u (DLSS Enabler activo)", gbVer.major, gbVer.minor);
-    else
-        std::snprintf(gbBuf, sizeof(gbBuf), "Disponible al usar DLSS Enabler");
-    PunkWidgets::KeyValueRow("Anti-Ghosting", gbBuf, (gbVer.major > 0) ? &pal.statusOk : &pal.textMut);
-
-    bool ignoreUi = (cfg->NvngxFGDispatchFlags.value_or_default() & 0x10000000u) != 0;
-    if (PunkWidgets::ToggleRow("Ghostbuster: ignorar textura UI", &ignoreUi, false,
-                               "Flag 0x10000000 para reducir ghosting en elementos de interfaz con DLSS Enabler"))
-    {
-        uint32_t fl = cfg->NvngxFGDispatchFlags.value_or_default();
-        fl = ignoreUi ? (fl | 0x10000000u) : (fl & ~0x10000000u);
-        cfg->NvngxFGDispatchFlags = fl;
-        MarkDirty();
-    }
-
-    bool fptOn = cfg->FGFramePacingTuning.value_or_default();
-    if (PunkWidgets::ToggleRow("Frame Pacing Tuning (FSR FG)", &fptOn))
-    {
-        cfg->FGFramePacingTuning = fptOn;
-        MarkDirty();
-    }
-
-    bool xePace = cfg->FGXeFGExtraPacing.value_or_default();
-    if (PunkWidgets::ToggleRow("Extra Pacing (XeSS FG)", &xePace))
-    {
-        cfg->FGXeFGExtraPacing = xePace;
-        MarkDirty();
-    }
-
-    bool disFlip = cfg->DisableFlipMetering.value_or_default();
-    if (PunkWidgets::ToggleRow("Desactivar Flip Metering (NVAPI)", &disFlip))
-    {
-        cfg->DisableFlipMetering = disFlip;
-        MarkDirty();
-    }
+    RenderVsyncSection();
 
     PunkWidgets::PopDimIfCleanView();
 }
