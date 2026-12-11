@@ -2250,44 +2250,44 @@ void RenderTabFrameGen(const PunkHud::TelemetryFrame& tel, double nowMs)
         const char* toast;
     };
     static constexpr FgQuickShortcut kPrimaryFgShortcuts[] = {
-        { "DLSSG-XeFG", "Referencia principal: traduce DLSS-G vía NVNGX hacia Intel XeFG (FakeMichau, 2×–6×).",
+        { "DLSSG-XeFG", "Referencia principal: traduce DLSS-G vía NVNGX hacia Intel XeFG (FakeMichau Build 16 · libxess_fg 1.3.4.95 · WMMA/XMX, 2×–6×).",
           FGInput::NvngxFG, FGOutput::NoFG, FGNvngxReplacement::Custom, "DLSSG-XeFG",
-          "NVNGX → DLSSG-XeFG (FakeMichau · hasta 6×) · Guarda y reinicia" },
-        { "SL → OpenFG", "Sustituye DLSS-G vía NVNGX por OpenFG 0.1.0 hasta 6× (Preset C Lite / A Full).",
+          "NVNGX → DLSSG-XeFG (FakeMichau B16 · XeFG 1.3.4.95 · hasta 6×) · Guarda y reinicia" },
+        { "SL → OpenFG", "Sustituye DLSS-G vía NVNGX por OpenFG 0.1.1 hasta 6× (Preset C Lite / A Full).",
           FGInput::NvngxFG, FGOutput::NoFG, FGNvngxReplacement::OpenFG, "",
-          "NVNGX → OpenFG 0.1.0 (hasta 6×) · Guarda y reinicia" },
+          "NVNGX → OpenFG 0.1.1 (hasta 6×) · Guarda y reinicia" },
         { "SL → NeuralHub", "Ejecuta DLSS-G Real mediante NeuralHub 0.9.0 D3D12 (Preset C Lite, hasta 6× + DMFG).",
           FGInput::NvngxFG, FGOutput::NoFG, FGNvngxReplacement::None, "",
           "NVNGX → NeuralHub 0.9.0 DLSS-FG (D3D12 · hasta 6×) · Guarda y reinicia" },
-        { "OptiFG → OpenFG", "Genera frames con OpenFG 0.1.0 desde el escalador (para juegos sin DLSS-G del juego).",
+        { "OptiFG → OpenFG", "Genera frames con OpenFG 0.1.1 desde el escalador (para juegos sin DLSS-G del juego).",
           FGInput::Upscaler, FGOutput::OpenFG, FGNvngxReplacement::None, "",
-          "OptiFG → OpenFG 0.1.0 (hasta 6×) · Guarda y reinicia" },
+          "OptiFG → OpenFG 0.1.1 (hasta 6×) · Guarda y reinicia" },
     };
     static constexpr FgQuickShortcut kLegacyFgShortcuts[] = {
-        { "DLSS Enabler", "Usa DLSS-G vía NVNGX reemplazado por DLSS Enabler (FSR 3 MFG hasta 6× + Ghostbuster).",
+        { "DLSS Enabler", "Usa DLSS-G vía NVNGX reemplazado por DLSS Enabler 4.10.0.33 (FSR 3 MFG hasta 6× + Ghostbuster).",
           FGInput::NvngxFG, FGOutput::NoFG, FGNvngxReplacement::Arturs, "",
-          "NVNGX → DLSS Enabler (FSR 3 MFG hasta 6×) · Guarda y reinicia" },
-        { "FSR 3/4 FFX", "Usa DLSS-G vía NVNGX reemplazado por AMD FFX FSR 3/4 FG (2×, swapchain Streamline).",
+          "NVNGX → DLSS Enabler 4.10.0.33 (FSR 3 MFG hasta 6×) · Guarda y reinicia" },
+        { "FSR 3/4 FFX", "Usa DLSS-G vía NVNGX reemplazado por AMD FFX FSR 3/4 FG 4.0.2 (2×, swapchain Streamline).",
           FGInput::NvngxFG, FGOutput::NoFG, FGNvngxReplacement::FFX, "",
-          "NVNGX → FSR 3/4 FG (FFX · 2×) · Guarda y reinicia" },
-        { "XeMFG XMX", "Usa DLSS-G vía NVNGX reemplazado por XeMFG XMX (libxess_fg 1.3.4.95, hasta 6×).",
+          "NVNGX → FSR 3/4 FG 4.0.2 (FFX · 2×) · Guarda y reinicia" },
+        { "XeMFG XMX", "Usa DLSS-G vía NVNGX reemplazado por XeMFG XMX (realdody Build 10 · libxess_fg 1.3.4.95, hasta 6×).",
           FGInput::NvngxFG, FGOutput::NoFG, FGNvngxReplacement::Custom, "XeMFG XMX",
-          "NVNGX → XeMFG XMX 1.3.4.95 (hasta 6×) · Guarda y reinicia" },
+          "NVNGX → XeMFG XMX (realdody B10 · XeFG 1.3.4.95 · hasta 6×) · Guarda y reinicia" },
         { "Apex FG", "Usa DLSS-G vía NVNGX reemplazado por Apex Neural Rendering FG (hasta 6× y DMFG).",
           FGInput::NvngxFG, FGOutput::NoFG, FGNvngxReplacement::Custom, "Apex Neural Rendering FG",
           "NVNGX → Apex NR FG (hasta 6× / DMFG) · Guarda y reinicia" },
-        { "HelixSR-FG", "Usa DLSS-G vía NVNGX reemplazado por HelixSR-FG 3.4.1 (hasta 6×, DMFG y LatencyPacing).",
+        { "HelixSR-FG", "Usa DLSS-G vía NVNGX reemplazado por HelixSR-FG 3.2.0 (hasta 6×, DMFG y LatencyPacing).",
           FGInput::NvngxFG, FGOutput::NoFG, FGNvngxReplacement::Custom, "HelixSR-FG",
-          "NVNGX → HelixSR-FG 3.4.1 (hasta 6× / DMFG) · Guarda y reinicia" },
-        { "SL → FSR", "Intercepta inputs DLSS-G de Streamline y genera frames con OptiScaler FSR 3/4 FG (2×).",
+          "NVNGX → HelixSR-FG 3.2.0 (hasta 6× / DMFG) · Guarda y reinicia" },
+        { "SL → FSR", "Intercepta inputs DLSS-G de Streamline y genera frames con OptiScaler FSR 3/4 FG 4.0.2 (2×).",
           FGInput::DLSSG, FGOutput::FSRFG, FGNvngxReplacement::None, "",
-          "Streamline → OptiScaler FSR 3/4 FG (2×) · Guarda y reinicia" },
-        { "SL → XeFG", "Intercepta inputs DLSS-G de Streamline y genera frames con OptiScaler Intel XeFG (hasta 8×).",
+          "Streamline → OptiScaler FSR 3/4 FG 4.0.2 (2×) · Guarda y reinicia" },
+        { "SL → XeFG", "Intercepta inputs DLSS-G de Streamline y genera frames con OptiScaler Intel XeFG 1.3.1.78 (hasta 8×).",
           FGInput::DLSSG, FGOutput::XeFG, FGNvngxReplacement::None, "",
-          "Streamline → OptiScaler Intel XeFG (hasta 8×) · Guarda y reinicia" },
+          "Streamline → OptiScaler Intel XeFG 1.3.1.78 (hasta 8×) · Guarda y reinicia" },
         { "OptiFG → FSR", "Genera FG desde los inputs del escalador (ideal para juegos sin DLSS-G nativo).",
           FGInput::Upscaler, FGOutput::FSRFG, FGNvngxReplacement::None, "",
-          "OptiFG (Escalador) → FSR 3/4 FG (2×) · Guarda y reinicia" },
+          "OptiFG (Escalador) → FSR 3/4 FG 4.0.2 (2×) · Guarda y reinicia" },
     };
 
     auto drawShortcutGrid = [&](const FgQuickShortcut* list, int count, int idBase)
@@ -2541,11 +2541,11 @@ void RenderTabFrameGen(const PunkHud::TelemetryFrame& tel, double nowMs)
         const std::array<FgOutputItem, 6> kOutputItems = {{
             { FGOutput::NoFG, "Ninguno (Apagado)", nullptr,
               "No genera fotogramas intermedios (salvo passthrough nativo XeFG).", false, "" },
-            { FGOutput::FSRFG, "FSR 3 / 4 FG (2×)", "2×",
-              "Generador de cuadros AMD FidelityFX (2×) con buena calidad de bordes y bajo coste.",
+            { FGOutput::FSRFG, "FSR 3 / 4 FG 4.0.2 (2×)", "2×",
+              "Generador de cuadros AMD FidelityFX 4.0.2 (2×) con buena calidad de bordes y bajo coste.",
               isOpenGL, "No soportado en OpenGL" },
-            { FGOutput::XeFG, "Intel XeFG (hasta 8×)", "Hasta 8×",
-              "Generador Intel XeSS Frame Generation desbloqueado hasta 8× en DX12.",
+            { FGOutput::XeFG, "Intel XeFG 1.3.1.78 (hasta 8×)", "Hasta 8×",
+              "Generador Intel XeSS Frame Generation (libxess_fg 1.3.1.78 + XeFGUnlock/XeFGPacing) desbloqueado hasta 8× en DX12.",
               isOpenGL, "No soportado en OpenGL" },
             { FGOutput::DLSSG, "DLSSG (Reemplazos NVNGX)", "MFG",
               "Enruta la salida hacia el proveedor Multi-Frame Gen seleccionado abajo.",
@@ -2553,7 +2553,7 @@ void RenderTabFrameGen(const PunkHud::TelemetryFrame& tel, double nowMs)
             { FGOutput::Reprojection, "Reprojection FG (WIP · 2×)", "2×",
               "Interpolación por reproyección rápida de baja latencia (2×).",
               !isDx12, "Requiere DX12 + DLSSG Streamline" },
-            { FGOutput::OpenFG, "OpenFG 0.1.0 (hasta 6×)", "Hasta 6×",
+            { FGOutput::OpenFG, "OpenFG 0.1.1 (hasta 6×)", "Hasta 6×",
               "Reimplementación abierta de DLSS Frame Generation sobre AMD RDNA 4 (hasta 6× con pacer propio, EvenSpacing y EarlyStart).",
               isOpenGL || isDx11, "Requiere DX12 o Vulkan" },
         }};
@@ -2642,14 +2642,14 @@ void RenderTabFrameGen(const PunkHud::TelemetryFrame& tel, double nowMs)
 
         // --- 3 proveedores principales primero ---
         nvxEntries.push_back({
-            "DLSSG-XeFG — FakeMichau",
+            "DLSSG-XeFG — FakeMichau B16 (XeFG 1.3.4.95)",
             "Ref · Hasta 6×",
-            "Referencia principal: traductor de llamadas DLSS-G Streamline hacia Intel XeFG (2× a 6×).",
+            "Referencia principal: traductor DLSS-G Streamline → Intel XeFG (FakeMichau Build 16 · libxess_fg 1.3.4.95 · WMMA/XMX, 2× a 6×).",
             FGNvngxReplacement::Custom, "DLSSG-XeFG", isCustomInstalled("DLSSG-XeFG"),
             "No instalado en OptiScaler\\custom\\DLSSG-XeFG\\"
         });
         nvxEntries.push_back({
-            "OpenFG 0.1.0 — Nvngx DLSS-FG",
+            "OpenFG 0.1.1 — Nvngx DLSS-FG",
             "Hasta 6× · Preset C/A",
             "Reimplementación abierta de DLSS Frame Generation sobre AMD RDNA 4 (hasta 6× con pacer propio y Preset C Lite).",
             FGNvngxReplacement::OpenFG, "", g_diskCache.openFgDll && !isVulkanSwap,
@@ -2662,10 +2662,10 @@ void RenderTabFrameGen(const PunkHud::TelemetryFrame& tel, double nowMs)
             primaryGpu.vendorId == VendorId::Nvidia ? "DLSS-G Real" : ("DLSS-G Real / NeuralHub " + nhVerStr),
             primaryGpu.vendorId == VendorId::Nvidia ? "Nativo" : (nhIs090 ? "Hasta 6× · DMFG" : "Hasta 4×"),
             primaryGpu.vendorId == VendorId::Nvidia
-                ? "Pasa las llamadas directamente a nvngx_dlssg.dll nativo de NVIDIA (RTX 40/50)."
+                ? "Pasa las llamadas directamente a nvngx_dlssg.dll nativo de NVIDIA 310.9.16 (RTX 40/50)."
                 : (nhIs090
-                       ? "Ejecuta nvngx_dlssg.dll nativo mediante NeuralHub 0.9.0 en AMD RDNA 3+ (100% D3D12, Preset C Lite, hasta 6× y DMFG; convive con danielblnc/Mochizuki/lmxxf NR)."
-                       : "Ejecuta nvngx_dlssg.dll nativo mediante NeuralHub 0.8.0 en AMD RDNA 3+ (host D3D12)."),
+                       ? ("Ejecuta nvngx_dlssg.dll nativo mediante NeuralHub " + nhVerStr + " en AMD RDNA 3+ (100% D3D12, Preset C Lite, hasta 6× y DMFG; convive con danielblnc/Mochizuki/lmxxf NR).")
+                       : ("Ejecuta nvngx_dlssg.dll nativo mediante NeuralHub " + nhVerStr + " en AMD RDNA 3+ (host D3D12).")),
             FGNvngxReplacement::None, "", canUseRealDlssg,
             (neuralHubOnDisk && !neuralHubGpuOk)
                 ? "No disponible: NeuralHub DLSS-FG requiere GPU AMD RDNA 3+ (RX 7000/9000)"
@@ -2676,9 +2676,9 @@ void RenderTabFrameGen(const PunkHud::TelemetryFrame& tel, double nowMs)
         if (includeLegacyEntry(FGNvngxReplacement::Arturs, ""))
         {
             nvxEntries.push_back({
-                "DLSS Enabler — FSR 3 MFG",
+                "DLSS Enabler 4.10.0.33 — FSR 3 MFG",
                 "Hasta 6×",
-                "Emulador completo DLSS-G basado en FSR 3 con soporte Multi-Frame Gen hasta 6× y Ghostbuster.",
+                "Emulador completo DLSS-G basado en FSR 3 (4.10.0.33) con soporte Multi-Frame Gen hasta 6× y Ghostbuster.",
                 FGNvngxReplacement::Arturs, "", state.artursFgFileAvailable,
                 "No instalado: falta dlss-enabler-headless.dll en OptiScaler\\"
             });
@@ -2686,9 +2686,9 @@ void RenderTabFrameGen(const PunkHud::TelemetryFrame& tel, double nowMs)
         if (includeLegacyEntry(FGNvngxReplacement::FFX, ""))
         {
             nvxEntries.push_back({
-                "FSR 3 / 4 FG — Nvngx FFX",
+                "FSR 3 / 4 FG 4.0.2 — Nvngx FFX",
                 "2×",
-                "Sustituye nvngx_dlssg.dll directamente por el runtime oficial AMD FidelityFX Frame Generation (2× fijo).",
+                "Sustituye nvngx_dlssg.dll directamente por el runtime oficial AMD FidelityFX Frame Generation 4.0.2 (2× fijo).",
                 FGNvngxReplacement::FFX, "", ffxFgReady,
                 isVulkanSwap ? "No soportado en Vulkan" : "No instalado: falta amd_fidelityfx_framegeneration_dx12.dll"
             });
@@ -2726,9 +2726,9 @@ void RenderTabFrameGen(const PunkHud::TelemetryFrame& tel, double nowMs)
         if (includeLegacyEntry(FGNvngxReplacement::Custom, "HelixSR-FG"))
         {
             nvxEntries.push_back({
-                "HelixSR-FG 3.4.1",
+                "HelixSR-FG 3.2.0",
                 "6× · DMFG",
-                "Generador de fotogramas HelixSR 3.4.1 (hasta 6× + Dynamic MFG, LatencyPacing y bajo ghosting).",
+                "Generador de fotogramas HelixSR 3.2.0 (hasta 6× + Dynamic MFG, LatencyPacing y bajo ghosting).",
                 FGNvngxReplacement::Custom, "HelixSR-FG", isCustomInstalled("HelixSR-FG"),
                 "No instalado en OptiScaler\\custom\\HelixSR-FG\\"
             });
@@ -2736,9 +2736,9 @@ void RenderTabFrameGen(const PunkHud::TelemetryFrame& tel, double nowMs)
         if (includeLegacyEntry(FGNvngxReplacement::Custom, "XeMFG XMX"))
         {
             nvxEntries.push_back({
-                "XeMFG XMX — libxess_fg 1.3.4.95",
+                "XeMFG XMX — realdody B10 (XeFG 1.3.4.95)",
                 "Hasta 6×",
-                "Runtime Intel XeSS Frame Generation 1.3.4.95 adaptado a Streamline/NVNGX con multiplicadores de 2× hasta 6×.",
+                "Fork legado de realdody (Build 10, libxess_fg 1.3.4.95) adaptado a Streamline/NVNGX (2×–6×). En AMD RDNA 4 se recomienda FakeMichau.",
                 FGNvngxReplacement::Custom, "XeMFG XMX", isCustomInstalled("XeMFG XMX"),
                 "No instalado en OptiScaler\\custom\\XeMFG XMX\\"
             });
