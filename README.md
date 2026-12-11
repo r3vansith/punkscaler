@@ -1,5 +1,9 @@
 # PUNKSCALER
 
+[![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](LICENSE)
+[![Repo Hygiene](https://github.com/r3vansith/punkscaler/actions/workflows/hygiene.yml/badge.svg)](https://github.com/r3vansith/punkscaler/actions/workflows/hygiene.yml)
+[![Latest Release](https://img.shields.io/github/v/release/r3vansith/punkscaler)](https://github.com/r3vansith/punkscaler/releases/latest)
+
 A custom fork of [`OpenNR-OptiScaler`](https://github.com/MatheusFerreiraS/OpenNR-OptiScaler) / [`OptiScaler`](https://github.com/optiscaler/OptiScaler) tailored for **AMD RDNA 4** GPUs, featuring a native **DX12 AMD Flip Meter Swapchain** implementation, **OpenRR FP8** stability tuning, **safe DX12 FSR 4 Hot-Swap**, **Dynamic MFG**, and a clean tonal Graphite ImGui interface.
 
 > **License:** GPL-3.0 (see [`LICENSE`](LICENSE)).  
@@ -13,7 +17,7 @@ A custom fork of [`OpenNR-OptiScaler`](https://github.com/MatheusFerreiraS/OpenN
 
 ### 1. AMD Flip Meter Swapchain DX12 (RDNA 4)
 - Native DX12 Flip Meter swapchain pacing (`FlipMeterSwapChain`) integrated with `Amdxc64Hooks` and exposed directly in the PUNKSCALER overlay UI.
-- Preallocates 8 swapchain buffers and guards `FlipResource` behind `FGResourceFlip` to prevent invalid resource states during dynamic Frame Generation transitions (validated at `29 → 116 FPS 4x`, `8.6 ms` FlipMeter pacing on RX 9060 XT).
+- Preallocates 8 swapchain buffers and guards `FlipResource` behind `FGResourceFlip` to prevent invalid resource states during dynamic Frame Generation transitions (validated at `29 -> 116 FPS 4x`, `8.6 ms` FlipMeter pacing on RX 9060 XT).
 
 ### 2. OpenRR FP8 & Ray Reconstruction Workflow
 - Full integration with `OpenNrRrRuntime` (`RrBackend = openrr`, `Fp8 = true`) for real-time Ray Reconstruction on AMD RDNA 4 without requiring DXGI vendor spoofing (`[Spoofing] Dxgi = false`).

@@ -1,0 +1,34 @@
+name: Repo Hygiene
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  hygiene:
+    name: License, Docs & Proprietary Binary Guard
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify LICENSE and README exist
+        run: |
+          test -f LICENSE
+          test -f README.md
+          echo "LICENSE and README.md verified."
+
+      - name: Block tracked proprietary vendor DLLs
+        run: |
+          BAD=$(git ls-files | grep -iE '(nvngx_dlss|libxess|libxell|amd_fidelityfx_|sl\..*\.dll)' || true)
+          if [ -n "$BAD" ]; then
+            echo "::error::Proprietary vendor DLLs must not be tracked in this repository:"
+            echo "$BAD"
+            exit 1
+          fi
+          echo "No proprietary vendor DLLs tracked."
