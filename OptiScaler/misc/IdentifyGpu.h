@@ -108,6 +108,7 @@ class IdentifyGpu
     static void updateInt8Support(bool sdkSupportsInt8, bool driverSupportsInt8);
 
     static bool queryAmdAsicInfo(LUID luid, uint32_t vendorId, uint32_t deviceId, uint32_t& family, uint32_t& revision);
+    static NTSTATUS queryAdapterInfo(LUID luid, UINT type, void* data, UINT size);
     // Under Wine: the cached vendor of the adapter, which IdentifyGpu took from the Vulkan driver, past a spoofed DXGI
     static bool isAmdAdapter(LUID luid);
 

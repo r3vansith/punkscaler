@@ -70,6 +70,8 @@ class IFGFeature_Dx12 : public virtual IFGFeature
     UINT64 _scAllocatorFenceValues[BUFFER_COUNT] {};
     ID3D12Fence* _scFence = nullptr;
     HANDLE _scFenceEvent = nullptr;
+    UINT64 _scFenceValue = 0;
+    std::mutex _scFenceMutex;
 
     ID3D12GraphicsCommandList* _uiCommandList[BUFFER_COUNT] {};
     ID3D12CommandAllocator* _uiCommandAllocator[BUFFER_COUNT] {};
@@ -112,12 +114,16 @@ class IFGFeature_Dx12 : public virtual IFGFeature
 
   protected:
     virtual void ReleaseObjects() = 0;
+    void ReleaseFences();
+    UINT64 SignalSCFence();
+    void SubmitSCCommandList(UINT index);
     virtual void CreateObjects(ID3D12Device* InDevice) = 0;
 
   public:
     virtual void* FrameGenerationContext() = 0;
     virtual void* SwapchainContext() = 0;
     virtual HWND Hwnd() = 0;
+    virtual void SwapchainReused() {}
 
     bool CreateSwapchain(IDXGIFactory* factory, ID3D12CommandQueue* cmdQueue, DXGI_SWAP_CHAIN_DESC* desc,
                          IDXGISwapChain** swapChain, bool readyToRelease);

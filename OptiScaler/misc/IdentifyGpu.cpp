@@ -1002,3 +1002,43 @@ FSR4Support IdentifyGpu::getFsr4ModelForAsic(uint32_t family, uint32_t revision,
 
     return FSR4Support::None;
 }
+
+NTSTATUS IdentifyGpu::queryAdapterInfo(LUID luid, UINT type, void* data, UINT size)
+{
+    constexpr NTSTATUS statusUnsuccessful = static_cast<NTSTATUS>(0xC0000001);
+
+    auto gdi32 = KernelBaseProxy::GetModuleHandleW_()(L"gdi32.dll");
+    if (gdi32 == nullptr)
+        gdi32 = NtdllProxy::LoadLibraryExW_Ldr(L"gdi32.dll", NULL, 0);
+    if (gdi32 == nullptr)
+        return statusUnsuccessful;
+
+    auto openAdapter = reinterpret_cast<decltype(&D3DKMTOpenAdapterFromLuid)>(
+        KernelBaseProxy::GetProcAddress_()(gdi32, "D3DKMTOpenAdapterFromLuid"));
+    auto queryInfo = reinterpret_cast<decltype(&D3DKMTQueryAdapterInfo)>(
+        KernelBaseProxy::GetProcAddress_()(gdi32, "D3DKMTQueryAdapterInfo"));
+    auto closeAdapter = reinterpret_cast<decltype(&D3DKMTCloseAdapter)>(
+        KernelBaseProxy::GetProcAddress_()(gdi32, "D3DKMTCloseAdapter"));
+
+    if (openAdapter == nullptr || queryInfo == nullptr || closeAdapter == nullptr)
+        return statusUnsuccessful;
+
+    D3DKMT_OPENADAPTERFROMLUID openData {};
+    openData.AdapterLuid = luid;
+    if (openAdapter(&openData) != 0)
+        return statusUnsuccessful;
+
+    D3DKMT_QUERYADAPTERINFO query {};
+    query.hAdapter = openData.hAdapter;
+    query.Type = static_cast<KMTQUERYADAPTERINFOTYPE>(type);
+    query.pPrivateDriverData = data;
+    query.PrivateDriverDataSize = size;
+
+    const auto status = queryInfo(&query);
+
+    D3DKMT_CLOSEADAPTER closeData {};
+    closeData.hAdapter = openData.hAdapter;
+    closeAdapter(&closeData);
+
+    return status;
+}

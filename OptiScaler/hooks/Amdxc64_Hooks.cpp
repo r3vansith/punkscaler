@@ -8,10 +8,65 @@
 #include <proxies/KernelBase_Proxy.h>
 #include <proxies/Ntdll_Proxy.h>
 #include <low_latency/input/input_antilag2.h>
+#include <mutex>
 #include <misc/IdentifyGpu.h>
 #include <Util.h>
 
 #pragma endregion
+
+static PFN_AmdExtD3DCreateInterface CreateInterfaceOf(IUnknown* pOuter)
+{
+    ID3D12Device* device = nullptr;
+    if (pOuter == nullptr || FAILED(pOuter->QueryInterface(IID_PPV_ARGS(&device))))
+        return Amdxc64Hooks::o_AmdExtD3DCreateInterface;
+
+    auto luid = device->GetAdapterLuid();
+    device->Release();
+
+    std::filesystem::path store;
+    for (const auto& gpu : IdentifyGpu::getAllGpus())
+    {
+        if (IsEqualLUID(gpu.luid, luid))
+            store = gpu.driverStore;
+    }
+
+    if (store.empty())
+        return Amdxc64Hooks::o_AmdExtD3DCreateInterface;
+
+    auto module = KernelBaseProxy::GetModuleHandleW_()((store / L"amdxc64.dll").c_str());
+    if (module == nullptr || module == Amdxc64Hooks::moduleAmdxc64)
+        return Amdxc64Hooks::o_AmdExtD3DCreateInterface;
+
+    auto createInterface = reinterpret_cast<PFN_AmdExtD3DCreateInterface>(
+        KernelBaseProxy::GetProcAddress_()(module, "AmdExtD3DCreateInterface"));
+
+    if (createInterface == nullptr)
+        return Amdxc64Hooks::o_AmdExtD3DCreateInterface;
+
+    static std::once_flag logOnce;
+    std::call_once(logOnce, [&] { LOG_INFO(L"Using amdxc64 of the device's driver: {}", store.wstring()); });
+
+    return createInterface;
+}
+
+HRESULT Amdxc64Hooks::CreateFlipMeter(ID3D12Device* device, IUnknown* swapChain, IAmdExtFlipMeter** flipMeter)
+{
+    *flipMeter = nullptr;
+
+    auto createInterface = CreateInterfaceOf(device);
+    if (createInterface == nullptr)
+        return E_NOINTERFACE;
+
+    IAmdExtD3DFactory* factory = nullptr;
+    auto result = createInterface(device, __uuidof(IAmdExtD3DFactory), (void**) &factory);
+    if (FAILED(result))
+        return result;
+
+    result = factory->CreateInterface(swapChain, __uuidof(IAmdExtFlipMeter), (void**) flipMeter);
+    factory->Release();
+
+    return result;
+}
 
 struct AmdExtD3DFactory : public IAmdExtD3DFactory
 {
@@ -375,7 +430,8 @@ void Amdxc64Hooks::HookFlipMeter(IAmdExtFlipMeter* flipMeter)
     }
 }
 
-HRESULT Amdxc64Hooks::SetFlipMeterConfig(IAmdExtFlipMeter* flipMeter, const AmdExtFlipMeterConfig& requested)
+HRESULT Amdxc64Hooks::SetFlipMeterConfig(IAmdExtFlipMeter* flipMeter, const AmdExtFlipMeterConfig& requested,
+                                         AmdExtFlipMeterConfig* applied)
 {
     // Modify a copy so FSR keeps its requested state and doesn't try to re-apply it
     auto config = requested;
@@ -384,8 +440,13 @@ HRESULT Amdxc64Hooks::SetFlipMeterConfig(IAmdExtFlipMeter* flipMeter, const AmdE
 
     auto result = o_FlipMeterSetConfig(flipMeter, &config);
 
-    LOG_INFO("Flip meter requested mode: {}, applied mode: {}, flags: {:X}, result: {:X}", requested.mode, config.mode,
-             config.flags, (UINT) result);
+    LOG_INFO("Flip meter requested mode: {}, applied mode: {}, generated frames: {}, flags: {:X}, pacer: {}, "
+             "status: {}, result: {:X}",
+             requested.mode, config.mode, config.generatedFrames, config.flags, config.pacerType, config.status,
+             (UINT) result);
+
+    if (applied != nullptr)
+        *applied = config;
 
     if (SUCCEEDED(result))
         State::Instance().amdFlipMeterMode = config.mode;
@@ -449,7 +510,12 @@ HRESULT STDMETHODCALLTYPE Amdxc64Hooks::hkFlipMeterSetConfig(IAmdExtFlipMeter* T
     if (This == flipMeter)
         flipMeterRequested = *config;
 
-    return SetFlipMeterConfig(This, *config);
+    AmdExtFlipMeterConfig applied {};
+    auto result = SetFlipMeterConfig(This, *config, &applied);
+    config->pacerType = applied.pacerType;
+    config->status = applied.status;
+
+    return result;
 }
 
 // FSR reads the config back when SetConfig fails

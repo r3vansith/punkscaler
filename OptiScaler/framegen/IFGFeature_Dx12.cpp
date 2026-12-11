@@ -604,6 +604,8 @@ bool IFGFeature_Dx12::CreateSwapchain1(IDXGIFactory* factory, ID3D12CommandQueue
                               desc->BufferCount, desc->Width, desc->Height, desc->Format, desc->Flags) == S_OK;
 
             *swapChain = (IDXGISwapChain1*) State::Instance().currentFGSwapchain;
+            if (result)
+                SwapchainReused();
             return result;
         }
         // Game is creating new swapchain without releasing old one,
@@ -621,4 +623,72 @@ bool IFGFeature_Dx12::CreateSwapchain1(IDXGIFactory* factory, ID3D12CommandQueue
     }
 
     return CreateSwapchain1Internal(factory, cmdQueue, hwnd, desc, pFullscreenDesc, swapChain);
+}
+
+UINT64 IFGFeature_Dx12::SignalSCFence()
+{
+    std::scoped_lock lock(_scFenceMutex);
+
+    if (_scFence == nullptr || _gameCommandQueue == nullptr)
+        return 0;
+
+    const auto value = ++_scFenceValue;
+    auto result = _gameCommandQueue->Signal(_scFence, value);
+
+    if (FAILED(result))
+    {
+        LOG_ERROR("SC fence signal failed. fence {}, result {:X}", value, (UINT) result);
+        return 0;
+    }
+
+    return value;
+}
+
+void IFGFeature_Dx12::SubmitSCCommandList(UINT index)
+{
+    if (index >= BUFFER_COUNT || !_scCommandListResetted[index])
+        return;
+
+    LOG_DEBUG("Executing _scCommandList[{}]: {:X}", index, (size_t) _scCommandList[index]);
+    auto closeResult = _scCommandList[index]->Close();
+
+    if (closeResult == S_OK)
+    {
+        _gameCommandQueue->ExecuteCommandLists(1, (ID3D12CommandList**) &_scCommandList[index]);
+        _scAllocatorFenceValues[index] = SignalSCFence();
+    }
+    else
+    {
+        LOG_ERROR("_scCommandList[{}]->Close() error: {:X}", index, (UINT) closeResult);
+    }
+
+    _scCommandListResetted[index] = false;
+}
+
+void IFGFeature_Dx12::ReleaseFences()
+{
+    std::scoped_lock lock(_scFenceMutex);
+
+    if (_uiFence != nullptr)
+    {
+        _uiFence->Release();
+        _uiFence = nullptr;
+    }
+    if (_scFence != nullptr)
+    {
+        _scFence->Release();
+        _scFence = nullptr;
+    }
+
+    for (auto event : { &_uiFenceEvent, &_scFenceEvent })
+    {
+        if (*event != nullptr)
+        {
+            CloseHandle(*event);
+            *event = nullptr;
+        }
+    }
+
+    _uiFenceValue = 0;
+    _scFenceValue = 0;
 }

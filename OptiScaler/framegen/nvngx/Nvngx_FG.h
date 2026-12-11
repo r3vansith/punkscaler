@@ -84,6 +84,12 @@ class Nvngx_FG
     static feature_version version();
     static feature_version extraVersion();
     static std::string activeProviderName();
+    static FGNvngxReplacement ActiveType() { return State::Instance().activeFgNvngx; }
+    static bool supportsInterpolationTimeInUse()
+    {
+        const auto t = State::Instance().activeFgNvngx;
+        return t == FGNvngxReplacement::Arturs || t == FGNvngxReplacement::Combo;
+    }
 
     // Live D3D12 NVNGX provider hot-swap
     static bool CanHotSwapTo(FGNvngxReplacement target, const std::string& customName, std::string* outReason = nullptr);

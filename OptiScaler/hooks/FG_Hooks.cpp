@@ -6,6 +6,7 @@
 #include <framegen/xefg/XeFG_Dx12.h>
 #include <framegen/dlssg/DLSSG_Dx12.h>
 #include <framegen/reprojection/Reprojection_Dx12.h>
+#include <framegen/flipmeter/FlipMeterFG_Dx12.h>
 
 #include <inputs/FG/FSR3_Dx12_FG.h>
 #include <inputs/FG/FfxApi_Dx12_FG.h>
@@ -215,6 +216,10 @@ HRESULT FGHooks::CreateSwapChain(IDXGIFactory* pFactory, IUnknown* pDevice, DXGI
         {
             State::Instance().currentFG = new Reprojection_Dx12();
         }
+        else if (State::Instance().activeFgOutput == FGOutput::FlipMeter)
+        {
+            State::Instance().currentFG = new FlipMeterFG_Dx12();
+        }
     }
 
     // Create FG swapchain
@@ -331,6 +336,10 @@ HRESULT FGHooks::CreateSwapChainForHwnd(IDXGIFactory* pFactory, IUnknown* pDevic
         else if (State::Instance().activeFgOutput == FGOutput::Reprojection)
         {
             State::Instance().currentFG = new Reprojection_Dx12();
+        }
+        else if (State::Instance().activeFgOutput == FGOutput::FlipMeter)
+        {
+            State::Instance().currentFG = new FlipMeterFG_Dx12();
         }
     }
 
@@ -1600,6 +1609,12 @@ ULONG FGHooks::hkFGRelease(IUnknown* This)
 
             // To prevent deadlock when FG release the swapchain
             skipReleaseChecks = true;
+
+            if (auto flipMeter = dynamic_cast<FlipMeterFG_Dx12*>(State::Instance().currentFG);
+                flipMeter != nullptr && _hwnd != NULL && flipMeter->Hwnd() == _hwnd)
+            {
+                flipMeter->StopPresenter();
+            }
 
             if (State::Instance().currentFG != nullptr)
             {

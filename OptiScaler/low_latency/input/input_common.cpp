@@ -1273,8 +1273,18 @@ bool InputCommon::dlssg_types_presents()
     auto fgOutput = state.activeFgOutput;
 
     return activeOutput == LowLatencyMode::AntiLag2 && fgOutput != FGOutput::FSRFG && fgOutput != FGOutput::XeFG &&
-           state.dlssgLastSetMode != sl::DLSSGMode::eOff && state.dlssgLastSetMode != sl::DLSSGMode::eDynamic &&
+           fgOutput != FGOutput::FlipMeter && state.dlssgLastSetMode != sl::DLSSGMode::eOff &&
+           state.dlssgLastSetMode != sl::DLSSGMode::eDynamic &&
            state.dlssgDetectedInterpolationCount == 1;
+}
+
+void InputCommon::fg_frame_type(bool interpolated)
+{
+    if (activeOutput != LowLatencyMode::AntiLag2)
+        return;
+
+    if (auto tech = currently_active_tech.load())
+        tech->set_async_marker(nullptr, { 0, MarkerType::OUT_OF_BAND_PRESENT_START, interpolated });
 }
 
 void InputCommon::dlssg_present()
@@ -1574,8 +1584,9 @@ void InputCommon::update()
 InputResult InputCommon::mark_present_start(IUnknown* pDevice)
 {
     auto fg = State::Instance().CurrentFG();
+    auto fgOutput = State::Instance().activeFgOutput;
     bool fsrfgTypesFrames =
-        State::Instance().activeFgOutput == FGOutput::FSRFG && fg != nullptr && fg->IsActive() && !fg->IsPaused();
+        (fgOutput == FGOutput::FSRFG || fgOutput == FGOutput::FlipMeter) && fg != nullptr && fg->IsActive() && !fg->IsPaused();
 
     // UE only sends simulation markers
     bool marksEnds =

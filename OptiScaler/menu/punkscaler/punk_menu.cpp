@@ -2615,7 +2615,7 @@ void RenderTabFrameGen(const PunkHud::TelemetryFrame& tel, double nowMs)
         bool disabled;
         const char* reason;
     };
-    const std::array<FgOutputItem, 6> kOutputItems = {{
+    const std::array<FgOutputItem, 7> kOutputItems = {{
         { FGOutput::NoFG, "Ninguno (Apagado)", nullptr,
           "No genera fotogramas intermedios (salvo passthrough nativo XeFG).", false, "" },
         { FGOutput::FSRFG, fsrFgOutLabel.c_str(), "2×", fsrFgOutTip.c_str(), isOpenGL, "No soportado en OpenGL" },
@@ -2623,6 +2623,9 @@ void RenderTabFrameGen(const PunkHud::TelemetryFrame& tel, double nowMs)
         { FGOutput::DLSSG, "DLSSG (Reemplazos NVNGX)", "MFG",
           "Enruta la salida hacia el proveedor Multi-Frame Gen seleccionado abajo.", isOpenGL || isDx11,
           "Requiere DX12 o Vulkan" },
+        { FGOutput::FlipMeter, "AMD Flip Meter (RDNA 4 · hasta 6×)", "RDNA 4",
+          "Swapchain AMD Flip Meter asistido por driver (DX12): presenta cualquier reemplazo NVNGX con pacing de hardware, >2× (vía .reg) y Constant FPS.",
+          !isDx12, "Requiere DX12 + GPU AMD RDNA 4" },
         { FGOutput::Reprojection, "Reprojection FG (WIP · 2×)", "2×",
           "Interpolación por reproyección rápida de baja latencia (2×).", !isDx12,
           "Requiere DX12 + DLSSG Streamline" },
@@ -2633,7 +2636,7 @@ void RenderTabFrameGen(const PunkHud::TelemetryFrame& tel, double nowMs)
 
     const auto cfgOut = cfg->FGOutput.value_or_default();
     int curOutIdx = 0;
-    std::array<PunkWidgets::RichComboItem, 6> outRich {};
+    std::array<PunkWidgets::RichComboItem, 7> outRich {};
     for (int i = 0; i < static_cast<int>(kOutputItems.size()); ++i)
     {
         const auto& item = kOutputItems[i];
@@ -2675,7 +2678,7 @@ void RenderTabFrameGen(const PunkHud::TelemetryFrame& tel, double nowMs)
             ImGui::TextUnformatted("Directo al reemplazo NVNGX");
             ImGui::PopStyleColor();
         }
-        else if (PunkWidgets::RichComboInline("##FgOutputCombo", &curOutIdx, outRich.data(), 6, -1.0f, false,
+        else if (PunkWidgets::RichComboInline("##FgOutputCombo", &curOutIdx, outRich.data(), 7, -1.0f, false,
                                               "Motor que genera los fotogramas interpolados a partir de la Entrada FG elegida.",
                                               false))
         {
@@ -2700,9 +2703,38 @@ void RenderTabFrameGen(const PunkHud::TelemetryFrame& tel, double nowMs)
         ImGui::PopStyleColor();
     }
 
+    if (!usesNvngxInput && (cfgOut == FGOutput::FlipMeter || state.activeFgOutput == FGOutput::FlipMeter))
+    {
+        int fmCount = std::clamp(cfg->FGFlipMeterInterpolationCount.value_or_default(), 1, 5);
+        static constexpr const char* kFmMultLabels[] = { "2×", "3×", "4×", "5×", "6×" };
+        int fmIdx = fmCount - 1;
+        ImGui::AlignTextToFramePadding();
+        ImGui::PushStyleColor(ImGuiCol_Text, pal.textSec);
+        ImGui::TextUnformatted("Multiplicador Flip Meter");
+        ImGui::PopStyleColor();
+        ImGui::SameLine(0.0f, 12.0f);
+        if (PunkWidgets::Segmented("##FmMult", &fmIdx, kFmMultLabels, 5, false))
+        {
+            cfg->FGFlipMeterInterpolationCount = fmIdx + 1;
+            MarkDirty();
+        }
+        PunkWidgets::ItemTooltip(
+            "Cuadros generados con pacing de driver AMD. >2× requiere Gmx_DriverFramePacingMaxGenFrames (.reg) + reinicio de Windows.");
+
+        float fmTarget = cfg->FGFlipMeterTargetFps.value_or_default();
+        if (PunkWidgets::SliderFloatRow("Constant FPS (0 = Off)", &fmTarget, 0.0f, 360.0f, 0.0f,
+                                        fmTarget <= 0.5f ? "Off" : "%.0f FPS", false,
+                                        "Ratio fraccional constante en Flip Meter (óptimo con DLSS Enabler). 0 = usa el multiplicador fijo."))
+        {
+            cfg->FGFlipMeterTargetFps = (fmTarget < 20.0f) ? 0.0f : fmTarget;
+            MarkDirty();
+        }
+    }
+
     // --- 3. Proveedor Multi-Frame Gen / Reemplazo NVNGX (RichComboRow con descripción con delay) ---
     const bool showNvngxSelector =
-        usesNvngxInput || (cfg->FGOutput.value_or_default() == FGOutput::DLSSG);
+        usesNvngxInput || (cfg->FGOutput.value_or_default() == FGOutput::DLSSG) ||
+        (cfg->FGOutput.value_or_default() == FGOutput::FlipMeter);
     if (showNvngxSelector)
     {
         auto isCustomInstalled = [&](const char* name) -> bool

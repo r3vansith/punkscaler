@@ -61,6 +61,7 @@ enum class FGOutput : uint32_t
     DLSSG,
     XeFG,
     Reprojection,
+    FlipMeter, // AMD flip meter + NvngxFG
     OpenFG // runs as FSRFG (FFX swapchain and pacing), the OpenFG runtime generates the frames
 };
 
@@ -74,6 +75,7 @@ template <> struct EnumConfig<FGOutput>
         { FGOutput::DLSSG, "DLSSG" },
         { FGOutput::XeFG, "XeFG" },
         { FGOutput::Reprojection, "Reprojection" },
+        { FGOutput::FlipMeter, "FlipMeter" },
         { FGOutput::OpenFG, "OpenFG" },
     };
 };
@@ -318,6 +320,7 @@ class State
     // AMD driver flip metering
     bool amdFlipMeterCreated = false;
     uint32_t amdFlipMeterMode = 0;
+    std::optional<bool> amdFlipMeterSupported {}; // Set once the flip meter output has asked the driver
 
     // for realtime changes
     ankerl::unordered_dense::map<unsigned int, bool> changeBackend;

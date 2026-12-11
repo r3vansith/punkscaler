@@ -1678,7 +1678,7 @@ void CheckMemoryForProxies()
     const auto fgIn = state.activeFgInput;
     const auto fgOut = state.activeFgOutput;
     const bool usesCustomBundledXeFG =
-        ((fgIn == FGInput::NvngxFG || fgOut == FGOutput::DLSSG) &&
+        ((fgIn == FGInput::NvngxFG || fgOut == FGOutput::DLSSG || fgOut == FGOutput::FlipMeter) &&
          state.activeFgNvngx == FGNvngxReplacement::Custom &&
          !Nvngx_Custom::FindBundledXeFGPath(state.activeFgNvngxCustomName).empty());
     const bool wantsOptiXeFG = (fgOut == FGOutput::XeFG) || (fgIn == FGInput::XeFG) || (fgIn == FGInput::ForceXeLL) ||
@@ -1978,7 +1978,9 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
             State::Instance().activeFgOutput = FGOutput::NoFG;
         }
 
-        if (State::Instance().activeFgInput != FGInput::NvngxFG && State::Instance().activeFgOutput != FGOutput::DLSSG)
+        if (State::Instance().activeFgInput != FGInput::NvngxFG &&
+            State::Instance().activeFgOutput != FGOutput::DLSSG &&
+            State::Instance().activeFgOutput != FGOutput::FlipMeter)
             State::Instance().activeFgNvngx = FGNvngxReplacement::None;
 
         // NeuralHub's host serves real DLSS-FG on AMD, as an Ada+ GeForce does: no replacement unless the INI names one.

@@ -190,6 +190,7 @@ class InputCommon
     // many frames XeFG sends to its presenter for it (xefgSwapChainGetLastPresentStatus)
     static uint64_t xefg_marked_frame_id() { return xefg_frame_id; }
     static void xefg_present_status(uint64_t frameIdBefore, uint32_t framesPresented);
+    static void fg_frame_type(bool interpolated);
 
     // The best of the inputs the game sends: Reflex, XeLL enabled in the game, AntiLag 2, UE, XeLL, then
     // OptiScaler's own Streamline
