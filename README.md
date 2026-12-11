@@ -5,6 +5,8 @@ A custom fork of [`OpenNR-OptiScaler`](https://github.com/MatheusFerreiraS/OpenN
 > **License:** GPL-3.0 (see [`LICENSE`](LICENSE)).  
 > **Redistribution policy:** This repository contains **source code only**. Proprietary vendor DLLs (`nvngx_dlss*.dll`, `libxess*.dll`, `amd_fidelityfx_*.dll`, etc.) are not included.
 
+![PUNKSCALER Overlay UI (AMD Flip Meter + OpenRR)](images/punkscaler-ui.png)
+
 ---
 
 ## Key Features
