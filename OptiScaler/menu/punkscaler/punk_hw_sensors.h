@@ -6,6 +6,9 @@ namespace PunkHwSensors
 {
 struct Snapshot
 {
+    std::string gpuName;
+    std::string cpuName;
+
     // GPU (AMD ADL2 + DXGI VRAM — 100% native in user-mode, zero external apps)
     bool gpuTempValid = false;
     float gpuEdgeC = 0.0f;

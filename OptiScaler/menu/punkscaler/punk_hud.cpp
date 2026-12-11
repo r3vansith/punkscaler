@@ -302,20 +302,20 @@ void Render(const TelemetryFrame& f)
                     dl->AddLine(hwSep, ImVec2(hwSep.x + rowW, hwSep.y), ImGui::GetColorU32(pal.border), 1.0f);
                     ImGui::Dummy(ImVec2(0.0f, 2.0f * hudScale));
 
-                    std::string gpuLine = "GPU";
-                    if (hw.gpuTempValid)
-                    {
-                        char b[32];
-                        if (hw.gpuHotspotValid)
-                            std::snprintf(b, sizeof(b), " %.0f°C (%.0f°)", hw.gpuEdgeC, hw.gpuHotspotC);
-                        else
-                            std::snprintf(b, sizeof(b), " %.0f°C", hw.gpuEdgeC);
-                        gpuLine += b;
-                    }
+                    std::string gpuLine = hw.gpuName.empty() ? "GPU" : hw.gpuName;
                     if (hw.gpuUsageValid)
                     {
                         char b[16];
                         std::snprintf(b, sizeof(b), " · %.0f%%", hw.gpuUsagePct);
+                        gpuLine += b;
+                    }
+                    if (hw.gpuTempValid)
+                    {
+                        char b[32];
+                        if (hw.gpuHotspotValid)
+                            std::snprintf(b, sizeof(b), " · %.0f°C (%.0f°)", hw.gpuEdgeC, hw.gpuHotspotC);
+                        else
+                            std::snprintf(b, sizeof(b), " · %.0f°C", hw.gpuEdgeC);
                         gpuLine += b;
                     }
                     if (hw.gpuPowerValid)
@@ -332,19 +332,19 @@ void Render(const TelemetryFrame& f)
                     }
 
                     std::string cpuLine;
-                    if (hw.cpuUsageValid || hw.cpuTempValid)
+                    if (hw.cpuUsageValid || hw.cpuTempValid || !hw.cpuName.empty())
                     {
-                        cpuLine = "CPU";
-                        if (hw.cpuTempValid)
-                        {
-                            char b[16];
-                            std::snprintf(b, sizeof(b), " %.0f°C", hw.cpuTempC);
-                            cpuLine += b;
-                        }
+                        cpuLine = hw.cpuName.empty() ? "CPU" : hw.cpuName;
                         if (hw.cpuUsageValid)
                         {
                             char b[16];
-                            std::snprintf(b, sizeof(b), "%s%.0f%%", hw.cpuTempValid ? " · " : " ", hw.cpuUsagePct);
+                            std::snprintf(b, sizeof(b), " · %.0f%%", hw.cpuUsagePct);
+                            cpuLine += b;
+                        }
+                        if (hw.cpuTempValid)
+                        {
+                            char b[16];
+                            std::snprintf(b, sizeof(b), " · %.0f°C", hw.cpuTempC);
                             cpuLine += b;
                         }
                         if (hw.cpuPowerValid)
@@ -355,13 +355,26 @@ void Render(const TelemetryFrame& f)
                         }
                     }
 
-                    hudText(pal.textSec, gpuLine.c_str());
-                    if (!cpuLine.empty())
+                    std::string ramLine;
+                    if (hw.ramValid && hw.ramTotalGb > 0.0f)
                     {
-                        ImGui::SameLine(0.0f, 8.0f * hudScale);
-                        hudText(pal.textSec, "|");
-                        ImGui::SameLine(0.0f, 8.0f * hudScale);
-                        hudText(pal.textSec, cpuLine.c_str());
+                        char b[40];
+                        const float ramPct = (hw.ramUsedGb / hw.ramTotalGb) * 100.0f;
+                        std::snprintf(b, sizeof(b), "RAM %.1f/%.0f GB (%.0f%%)", hw.ramUsedGb, hw.ramTotalGb, ramPct);
+                        ramLine = b;
+                    }
+
+                    hudText(pal.textSec, gpuLine.c_str());
+                    if (!cpuLine.empty() || !ramLine.empty())
+                    {
+                        std::string row2;
+                        if (!cpuLine.empty() && !ramLine.empty())
+                            row2 = cpuLine + " | " + ramLine;
+                        else if (!cpuLine.empty())
+                            row2 = cpuLine;
+                        else
+                            row2 = ramLine;
+                        hudText(pal.textSec, row2.c_str());
                     }
                 }
             }

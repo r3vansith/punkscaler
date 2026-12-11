@@ -222,6 +222,8 @@ struct SensorWorker
 
     // DXGI VRAM
     Microsoft::WRL::ComPtr<IDXGIAdapter3> dxgiAdapter3;
+    std::string cachedGpuName;
+    std::string cachedCpuName;
 
     // Win32 CPU %
     uint64_t prevIdle = 0;
@@ -275,10 +277,64 @@ struct SensorWorker
                         {
                             bestVram = desc.DedicatedVideoMemory;
                             dxgiAdapter3 = a3;
+                            int len = WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, nullptr, 0, nullptr, nullptr);
+                            if (len > 1)
+                            {
+                                std::string gname(static_cast<size_t>(len - 1), '\0');
+                                WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, gname.data(), len, nullptr, nullptr);
+                                for (const char* pfx : { "AMD Radeon ", "NVIDIA GeForce ", "Intel(R) Arc(TM) " })
+                                {
+                                    const size_t plen = std::strlen(pfx);
+                                    if (gname.rfind(pfx, 0) == 0)
+                                    {
+                                        gname.erase(0, plen);
+                                        break;
+                                    }
+                                }
+                                const std::string gsfx = " Graphics";
+                                if (gname.size() > gsfx.size() && gname.compare(gname.size() - gsfx.size(), gsfx.size(), gsfx) == 0)
+                                    gname.erase(gname.size() - gsfx.size());
+                                cachedGpuName = gname;
+                            }
                         }
                     }
                 }
                 adapter1.Reset();
+            }
+        }
+
+        // 3. CPU model name from Windows Registry
+        {
+            wchar_t cpuBuf[256] {};
+            DWORD cb = sizeof(cpuBuf);
+            if (RegGetValueW(HKEY_LOCAL_MACHINE, L"HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0",
+                             L"ProcessorNameString", RRF_RT_REG_SZ, nullptr, cpuBuf, &cb) == ERROR_SUCCESS)
+            {
+                int len = WideCharToMultiByte(CP_UTF8, 0, cpuBuf, -1, nullptr, 0, nullptr, nullptr);
+                if (len > 1)
+                {
+                    std::string cname(static_cast<size_t>(len - 1), '\0');
+                    WideCharToMultiByte(CP_UTF8, 0, cpuBuf, -1, cname.data(), len, nullptr, nullptr);
+                    while (!cname.empty() && (cname.back() == ' ' || cname.back() == '\0'))
+                        cname.pop_back();
+                    for (const char* pfx : { "AMD ", "Intel(R) Core(TM) " })
+                    {
+                        const size_t plen = std::strlen(pfx);
+                        if (cname.rfind(pfx, 0) == 0)
+                        {
+                            cname.erase(0, plen);
+                            break;
+                        }
+                    }
+                    const auto corePos = cname.find("-Core Processor");
+                    if (corePos != std::string::npos)
+                    {
+                        auto sp = cname.rfind(' ', corePos);
+                        if (sp != std::string::npos)
+                            cname.erase(sp);
+                    }
+                    cachedCpuName = cname;
+                }
             }
         }
     }
@@ -301,6 +357,8 @@ struct SensorWorker
     void PollOnce()
     {
         PunkHwSensors::Snapshot s {};
+        s.gpuName = cachedGpuName;
+        s.cpuName = cachedCpuName;
 
         // 1. AMD ADL2 live GPU metrics (edge, hotspot, activity %, TBP W, gfx clock MHz)
         if (adlCtx && adlQueryPmLog)
