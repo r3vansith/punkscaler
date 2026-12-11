@@ -2232,6 +2232,15 @@ void RenderTabFrameGen(const PunkHud::TelemetryFrame& tel, double nowMs)
     PunkWidgets::SectionHeaderWithChip(
         "Motor de Frame Generation", fgSt.chipText.c_str(), fgChipCol, fgSt.isLive || fgSt.isWarn, fgSt.tooltip);
 
+    bool fgEnabled = IsFgSwitchOn();
+    if (PunkWidgets::ToggleRow("Activar Frame Generation", &fgEnabled, false,
+                               "Activa o pausa el generador de fotogramas en vivo"))
+    {
+        ApplyFgSwitch(fgEnabled);
+        MarkDirty();
+    }
+    ImGui::Spacing();
+
     if (cfg->ForceXeLL.value_or_default() || cfg->FGInput.value_or_default() == FGInput::ForceXeLL)
     {
         ImGui::PushStyleColor(ImGuiCol_Text, pal.statusWarn);
@@ -3023,14 +3032,6 @@ void RenderTabFrameGen(const PunkHud::TelemetryFrame& tel, double nowMs)
         ImGui::PushStyleColor(ImGuiCol_Text, pal.statusWarn);
         ImGui::TextUnformatted("Cambio de pipeline FG pendiente: pulsa Guardar arriba y reinicia el juego para aplicar.");
         ImGui::PopStyleColor();
-    }
-
-    bool fgEnabled = IsFgSwitchOn();
-    if (PunkWidgets::ToggleRow("Activar Frame Generation", &fgEnabled, false,
-                               "Activa o pausa el generador de fotogramas en vivo"))
-    {
-        ApplyFgSwitch(fgEnabled);
-        MarkDirty();
     }
 
     // Multiplicador + DMFG
