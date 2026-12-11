@@ -1,9 +1,10 @@
 ﻿#include "pch.h"
 #include "punk_theme.h"
 
-#include "fonts/inter_regular_tnum.h"
-#include "fonts/inter_medium_tnum.h"
-#include "fonts/inter_semibold_tnum.h"
+#include "fonts/ibm_plex_sans_regular.h"
+#include "fonts/ibm_plex_sans_medium.h"
+#include "fonts/ibm_plex_sans_semibold.h"
+#include "fonts/ibm_plex_mono_regular.h"
 
 #include <Config.h>
 #include <algorithm>
@@ -109,10 +110,10 @@ void GetActiveColors(ImVec4& bg, ImVec4& surface, ImVec4& accent)
 
     if (slot == 0)
     {
-        // Slot 0: Grafito claro (Light Studio suave: papel piedra #E6E7EB + superficie #F3F4F6 + grafito #3B4252)
-        ParseHex("#E6E7EB", bg);
-        ParseHex("#F3F4F6", surface);
-        ParseHex("#3B4252", accent);
+        // Slot 0: Grafito oscuro tonal (#151515 ventana, #1C1C1C cards, #222222 controles, #333333 activos)
+        ParseHex("#151515", bg);
+        ParseHex("#1C1C1C", surface);
+        ParseHex("#333333", accent);
     }
     else if (slot == 1)
     {
@@ -125,11 +126,11 @@ void GetActiveColors(ImVec4& bg, ImVec4& surface, ImVec4& accent)
     {
         // Slot 2: Personalizado
         if (!ParseHex(cfg->PunkCustomBg.value_or_default(), bg))
-            ParseHex("#0D0D0D", bg);
+            ParseHex("#151515", bg);
         if (!ParseHex(cfg->PunkCustomSurface.value_or_default(), surface))
-            ParseHex("#171717", surface);
+            ParseHex("#1C1C1C", surface);
         if (!ParseHex(cfg->PunkCustomAccent.value_or_default(), accent))
-            ParseHex("#C86428", accent);
+            ParseHex("#333333", accent);
     }
 }
 
@@ -146,19 +147,23 @@ void InitFonts(ImGuiIO& io, float baseSize)
 
     const float sz = std::clamp(baseSize, 12.0f, 18.0f);
 
-    g_fonts.regular = atlas->AddFontFromMemoryTTF(const_cast<unsigned char*>(punk_inter_regular_data),
-                                                  static_cast<int>(punk_inter_regular_size), sz, &cfg,
+    g_fonts.regular = atlas->AddFontFromMemoryTTF(const_cast<unsigned char*>(punk_plex_sans_regular_data),
+                                                  static_cast<int>(punk_plex_sans_regular_size), sz, &cfg,
                                                   kSpanishGlyphRanges);
-    g_fonts.medium = atlas->AddFontFromMemoryTTF(const_cast<unsigned char*>(punk_inter_medium_data),
-                                                 static_cast<int>(punk_inter_medium_size), sz, &cfg,
+    g_fonts.medium = atlas->AddFontFromMemoryTTF(const_cast<unsigned char*>(punk_plex_sans_medium_data),
+                                                 static_cast<int>(punk_plex_sans_medium_size), sz, &cfg,
                                                  kSpanishGlyphRanges);
-    g_fonts.semibold = atlas->AddFontFromMemoryTTF(const_cast<unsigned char*>(punk_inter_semibold_data),
-                                                   static_cast<int>(punk_inter_semibold_size), sz, &cfg,
+    g_fonts.semibold = atlas->AddFontFromMemoryTTF(const_cast<unsigned char*>(punk_plex_sans_semibold_data),
+                                                   static_cast<int>(punk_plex_sans_semibold_size), sz, &cfg,
                                                    kSpanishGlyphRanges);
-    g_fonts.metricBig = atlas->AddFontFromMemoryTTF(const_cast<unsigned char*>(punk_inter_semibold_data),
-                                                    static_cast<int>(punk_inter_semibold_size), sz * 1.45f, &cfg,
+    g_fonts.metricBig = atlas->AddFontFromMemoryTTF(const_cast<unsigned char*>(punk_plex_sans_semibold_data),
+                                                    static_cast<int>(punk_plex_sans_semibold_size), sz * 1.45f, &cfg,
                                                     kSpanishGlyphRanges);
-    g_fonts.mono = g_fonts.regular;
+    g_fonts.mono = atlas->AddFontFromMemoryTTF(const_cast<unsigned char*>(punk_plex_mono_regular_data),
+                                               static_cast<int>(punk_plex_mono_regular_size), sz * 0.94f, &cfg,
+                                               kSpanishGlyphRanges);
+    if (g_fonts.mono == nullptr)
+        g_fonts.mono = g_fonts.regular;
 
     if (g_fonts.regular != nullptr)
         io.FontDefault = g_fonts.regular;
@@ -175,6 +180,8 @@ void ApplyImGuiStyle()
     const float surfLum = RelLuminance(surface);
     const float accLum = RelLuminance(accent);
     const bool isLight = bgLum > 0.42f;
+    const bool isTonalGraphite =
+        !isLight && (std::abs(accent.x - accent.y) < 0.025f && std::abs(accent.y - accent.z) < 0.025f);
 
     const ImVec4 white(1.0f, 1.0f, 1.0f, 1.0f);
     const ImVec4 black(0.0f, 0.0f, 0.0f, 1.0f);
@@ -187,35 +194,55 @@ void ApplyImGuiStyle()
     g_palette.bgAlpha = WithAlpha(bg, bgAlpha);
     g_palette.surface = surface;
     g_palette.surfaceAlpha = WithAlpha(surface, (std::min)(1.0f, bgAlpha + 0.02f));
-    g_palette.surfaceElev = isLight ? MixColor(surface, black, 0.035f) : MixColor(surface, white, 0.035f);
-    g_palette.surfaceHover = isLight ? MixColor(surface, black, 0.07f) : MixColor(surface, white, 0.07f);
-    g_palette.accent = accent;
-    g_palette.accentHover = isLight ? MixColor(accent, white, 0.14f)
-                                    : (accLum > 0.35f ? MixColor(accent, black, 0.14f) : MixColor(accent, white, 0.10f));
-    g_palette.accentActive = isLight ? MixColor(accent, black, 0.16f)
-                                     : (accLum < 0.08f ? MixColor(accent, white, 0.16f) : MixColor(accent, black, 0.16f));
-    g_palette.accentSoft = WithAlpha(accent, isLight ? 0.12f : 0.14f);
-    g_palette.accentBorder = WithAlpha(accent, 0.55f);
+    if (isTonalGraphite)
+    {
+        ParseHex("#222222", g_palette.surfaceElev);
+        ParseHex("#2A2A2A", g_palette.surfaceHover);
+        g_palette.accent = accent; // #333333
+        ParseHex("#3A3A3A", g_palette.accentHover);
+        ParseHex("#404040", g_palette.accentActive);
+        ParseHex("#2C2C2C", g_palette.accentSoft);
+        ParseHex("#4A4A4A", g_palette.accentBorder);
+        ParseHex("#EDEDED", g_palette.accentFg);
+        ParseHex("#E6E6E6", g_palette.accentText);
+        ParseHex("#D8D8D8", g_palette.accentUi);
+    }
+    else
+    {
+        g_palette.surfaceElev = isLight ? MixColor(surface, black, 0.035f) : MixColor(surface, white, 0.035f);
+        g_palette.surfaceHover = isLight ? MixColor(surface, black, 0.07f) : MixColor(surface, white, 0.07f);
+        g_palette.accent = accent;
+        g_palette.accentHover = isLight ? MixColor(accent, white, 0.14f)
+                                        : (accLum > 0.35f ? MixColor(accent, black, 0.14f) : MixColor(accent, white, 0.10f));
+        g_palette.accentActive = isLight ? MixColor(accent, black, 0.16f)
+                                         : (accLum < 0.08f ? MixColor(accent, white, 0.16f) : MixColor(accent, black, 0.16f));
+        g_palette.accentSoft = WithAlpha(accent, isLight ? 0.12f : 0.14f);
+        g_palette.accentBorder = WithAlpha(accent, 0.55f);
 
-    const ImVec4 darkFg(0.07f, 0.07f, 0.07f, 1.0f);
-    const float darkContrast = ContrastRatioLum(accLum, RelLuminance(darkFg));
-    const float whiteContrast = ContrastRatioLum(accLum, 1.0f);
-    g_palette.accentFg = (darkContrast > whiteContrast) ? darkFg : white;
-    g_palette.accentText = EnsureContrast(accent, bgLum, surfLum, 4.5f, isLight);
-    g_palette.accentUi = EnsureContrast(accent, bgLum, surfLum, 3.0f, isLight);
+        const ImVec4 darkFg(0.07f, 0.07f, 0.07f, 1.0f);
+        const float darkContrast = ContrastRatioLum(accLum, RelLuminance(darkFg));
+        const float whiteContrast = ContrastRatioLum(accLum, 1.0f);
+        g_palette.accentFg = (darkContrast > whiteContrast) ? darkFg : white;
+        g_palette.accentText = EnsureContrast(accent, bgLum, surfLum, 4.5f, isLight);
+        g_palette.accentUi = EnsureContrast(accent, bgLum, surfLum, 3.0f, isLight);
+    }
 
-    g_palette.border = isLight ? MixColor(ref, black, 0.14f) : MixColor(ref, white, 0.10f);
-    g_palette.borderStrong = isLight ? MixColor(ref, black, 0.25f) : MixColor(ref, white, 0.20f);
-    g_palette.hairlineTop = isLight ? ImVec4(1.0f, 1.0f, 1.0f, 0.65f) : ImVec4(1.0f, 1.0f, 1.0f, 0.065f);
-    g_palette.hairlineCtrl = isLight ? ImVec4(1.0f, 1.0f, 1.0f, 0.50f) : ImVec4(1.0f, 1.0f, 1.0f, 0.045f);
+    g_palette.border = isLight ? MixColor(ref, black, 0.14f) : ImVec4(0.18f, 0.18f, 0.18f, 1.0f);
+    g_palette.borderStrong = isLight ? MixColor(ref, black, 0.25f) : ImVec4(0.25f, 0.25f, 0.25f, 1.0f);
+    g_palette.hairlineTop = isLight ? ImVec4(1.0f, 1.0f, 1.0f, 0.65f) : ImVec4(1.0f, 1.0f, 1.0f, 0.045f);
+    g_palette.hairlineCtrl = isLight ? ImVec4(1.0f, 1.0f, 1.0f, 0.50f) : ImVec4(1.0f, 1.0f, 1.0f, 0.03f);
     g_palette.text = isLight ? ImVec4(0.09f, 0.095f, 0.11f, 1.0f) : ImVec4(0.925f, 0.925f, 0.925f, 1.0f);
-    g_palette.textSec = isLight ? ImVec4(0.28f, 0.30f, 0.34f, 1.0f) : ImVec4(0.608f, 0.608f, 0.608f, 1.0f);
-    g_palette.textMut = isLight ? ImVec4(0.39f, 0.41f, 0.45f, 1.0f) : ImVec4(0.520f, 0.520f, 0.520f, 1.0f);
-    g_palette.track = isLight ? MixColor(bg, black, 0.11f) : MixColor(bg, white, 0.11f);
-    g_palette.barBase = isLight ? MixColor(bg, black, 0.42f) : MixColor(bg, white, 0.40f);
-    g_palette.statusOk = isLight ? ImVec4(0.180f, 0.490f, 0.322f, 1.0f) : ImVec4(0.298f, 0.631f, 0.431f, 1.0f);
-    g_palette.statusWarn = isLight ? ImVec4(0.71f, 0.384f, 0.09f, 1.0f) : ImVec4(0.82f, 0.541f, 0.231f, 1.0f); // #D18A3B
-    g_palette.statusOff = isLight ? ImVec4(0.45f, 0.47f, 0.51f, 1.0f) : ImVec4(0.345f, 0.345f, 0.345f, 1.0f);
+    g_palette.textSec = isLight ? ImVec4(0.28f, 0.30f, 0.34f, 1.0f) : ImVec4(0.620f, 0.620f, 0.620f, 1.0f);
+    g_palette.textMut = isLight ? ImVec4(0.39f, 0.41f, 0.45f, 1.0f) : ImVec4(0.490f, 0.490f, 0.490f, 1.0f);
+    g_palette.track = isLight ? MixColor(bg, black, 0.11f) : ImVec4(0.133f, 0.133f, 0.133f, 1.0f);
+    g_palette.barBase = isLight ? MixColor(bg, black, 0.42f) : ImVec4(0.36f, 0.36f, 0.36f, 1.0f);
+    g_palette.statusOk = isTonalGraphite
+                             ? ImVec4(0.72f, 0.72f, 0.72f, 1.0f)
+                             : (isLight ? ImVec4(0.180f, 0.490f, 0.322f, 1.0f) : ImVec4(0.298f, 0.631f, 0.431f, 1.0f));
+    g_palette.statusWarn = isTonalGraphite
+                               ? ImVec4(0.58f, 0.58f, 0.58f, 1.0f)
+                               : (isLight ? ImVec4(0.71f, 0.384f, 0.09f, 1.0f) : ImVec4(0.82f, 0.541f, 0.231f, 1.0f));
+    g_palette.statusOff = isLight ? ImVec4(0.45f, 0.47f, 0.51f, 1.0f) : ImVec4(0.30f, 0.30f, 0.30f, 1.0f);
     g_palette.hudBg = WithAlpha(bg, hudAlpha);
     g_palette.hudSurface = WithAlpha(surface, hudAlpha);
 

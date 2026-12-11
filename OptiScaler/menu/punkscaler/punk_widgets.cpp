@@ -223,10 +223,7 @@ void SectionHeader(const char* title, const char* rightText)
         ImGui::PopStyleColor();
     }
 
-    const ImVec2 p = ImGui::GetCursorScreenPos();
-    const float w = ImGui::GetContentRegionAvail().x;
-    ImGui::GetWindowDrawList()->AddLine(ImVec2(p.x, p.y), ImVec2(p.x + w, p.y), ImGui::GetColorU32(pal.border), 1.0f);
-    ImGui::Dummy(ImVec2(0.0f, 3.0f));
+    ImGui::Dummy(ImVec2(0.0f, 2.0f));
 }
 
 void SectionHeaderWithChip(const char* title, const char* chipText, const ImVec4& dotColor, bool highlighted,
@@ -260,10 +257,8 @@ void SectionHeaderWithChip(const char* title, const char* chipText, const ImVec4
         if (highlighted && fonts.medium != nullptr)
             ImGui::PopFont();
 
-        const float dotSz = 5.5f * s;
-        const float gap = 6.0f * s;
-        const float padX = 7.0f * s;
-        const float chipW = padX * 2.0f + dotSz + gap + txtSz.x;
+        const float padX = 8.0f * s;
+        const float chipW = padX * 2.0f + txtSz.x;
 
         ImGui::SameLine();
         const float targetX = ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x - chipW;
@@ -280,29 +275,20 @@ void SectionHeaderWithChip(const char* title, const char* chipText, const ImVec4
         ImGui::PopID();
 
         ImDrawList* dl = ImGui::GetWindowDrawList();
-        const ImVec4 fill = highlighted ? MixCol(pal.surface, dotColor, 0.08f) : pal.surface;
-        const ImVec4 brd = highlighted ? ImVec4(dotColor.x, dotColor.y, dotColor.z, 0.42f) : pal.border;
+        const ImVec4 fill = highlighted ? pal.accent : pal.surfaceElev;
+        const ImVec4 brd = highlighted ? pal.borderStrong : pal.border;
         const ImVec4 txtCol = highlighted ? pal.text : pal.textSec;
 
         dl->AddRectFilled(cMin, cMax, ImGui::GetColorU32(fill), 2.0f);
         dl->AddRect(cMin, cMax, ImGui::GetColorU32(brd), 2.0f);
-        dl->AddLine(ImVec2(cMin.x + 2.0f, cMin.y + 1.0f), ImVec2(cMax.x - 2.0f, cMin.y + 1.0f),
-                    ImGui::GetColorU32(pal.hairlineCtrl), 1.0f);
 
-        const float dotX = cMin.x + padX;
-        const float dotY = cMin.y + (chipH - dotSz) * 0.5f;
-        dl->AddRectFilled(ImVec2(dotX, dotY), ImVec2(dotX + dotSz, dotY + dotSz), ImGui::GetColorU32(dotColor), 1.0f);
-
-        const float txtX = dotX + dotSz + gap;
+        const float txtX = cMin.x + padX;
         const float txtY = cMin.y + (chipH - txtSz.y) * 0.5f;
         dl->AddText(chipFont, ImGui::GetFontSize(), ImVec2(txtX, txtY), ImGui::GetColorU32(txtCol), chipText);
+        (void)dotColor;
     }
 
-    ImGui::SetCursorPosY(startY + chipH + 3.0f * s);
-    const ImVec2 p = ImGui::GetCursorScreenPos();
-    const float w = ImGui::GetContentRegionAvail().x;
-    ImGui::GetWindowDrawList()->AddLine(ImVec2(p.x, p.y), ImVec2(p.x + w, p.y), ImGui::GetColorU32(pal.border), 1.0f);
-    ImGui::Dummy(ImVec2(0.0f, 3.0f * s));
+    ImGui::SetCursorPosY(startY + chipH + 4.0f * s);
 }
 
 void RestartTag(const char* text)
@@ -763,14 +749,7 @@ bool RichComboInline(const char* id, int* currentIndex, const RichComboItem* ite
                 ImGui::GetColorU32(pal.hairlineCtrl), 1.0f);
 
     float textX = btnMin.x + 9.0f;
-    if (showStatusDot)
-    {
-        const float dotSz = 5.5f;
-        const float dotY = btnMin.y + (btnH - dotSz) * 0.5f;
-        const ImVec4 dotCol = (!curItem.available || disabled) ? pal.statusOff : pal.statusOk;
-        dl->AddRectFilled(ImVec2(textX, dotY), ImVec2(textX + dotSz, dotY + dotSz), ImGui::GetColorU32(dotCol), 1.0f);
-        textX += dotSz + 6.0f;
-    }
+    (void)showStatusDot;
 
     // Minimal crisp chevron on right (flips up when open)
     const float chevCx = btnMax.x - 12.0f;
@@ -860,14 +839,6 @@ bool RichComboInline(const char* id, int* currentIndex, const RichComboItem* ite
             }
 
             float ix = rMin.x + 8.0f;
-            if (showStatusDot)
-            {
-                const float dotSz = 5.5f * UiScale();
-                const float dotY = rMin.y + (itemH - dotSz) * 0.5f;
-                const ImVec4 dCol = !it.available ? pal.statusOff : (isSel ? pal.accentUi : pal.textMut);
-                pdl->AddRectFilled(ImVec2(ix, dotY), ImVec2(ix + dotSz, dotY + dotSz), ImGui::GetColorU32(dCol), 1.0f);
-                ix += dotSz + 6.0f;
-            }
 
             float rightReserve = 8.0f;
             if (it.badge != nullptr && it.badge[0] != '\0')

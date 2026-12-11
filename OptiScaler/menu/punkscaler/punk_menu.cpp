@@ -33,6 +33,8 @@
 #include <plugins/PluginApi.h>
 #include <menu/menu_common.h>
 
+#pragma comment(lib, "Version.lib")
+
 #include <magic_enum.hpp>
 
 #include <algorithm>
@@ -78,6 +80,53 @@ bool g_customPluginsScanned = false;
 std::vector<CustomNvngxFgPlugin> g_customFgPlugins;
 bool g_showLegacyFg = false;
 
+std::string QueryDllVersionStr(const std::filesystem::path& path, const char* fallback, int maxParts = 4)
+{
+    std::error_code ec;
+    if (path.empty() || !std::filesystem::exists(path, ec))
+        return fallback ? std::string(fallback) : std::string();
+
+    DWORD dummy = 0;
+    const DWORD sz = GetFileVersionInfoSizeW(path.c_str(), &dummy);
+    if (sz == 0)
+        return fallback ? std::string(fallback) : std::string();
+
+    std::vector<BYTE> buf(sz);
+    if (!GetFileVersionInfoW(path.c_str(), 0, sz, buf.data()))
+        return fallback ? std::string(fallback) : std::string();
+
+    VS_FIXEDFILEINFO* fi = nullptr;
+    UINT fiLen = 0;
+    if (!VerQueryValueW(buf.data(), L"\\", reinterpret_cast<LPVOID*>(&fi), &fiLen) || fi == nullptr ||
+        fiLen < sizeof(VS_FIXEDFILEINFO))
+        return fallback ? std::string(fallback) : std::string();
+
+    const unsigned v0 = HIWORD(fi->dwFileVersionMS);
+    const unsigned v1 = LOWORD(fi->dwFileVersionMS);
+    const unsigned v2 = HIWORD(fi->dwFileVersionLS);
+    const unsigned v3 = LOWORD(fi->dwFileVersionLS);
+    if (v0 == 0 && v1 == 0 && v2 == 0 && v3 == 0)
+        return fallback ? std::string(fallback) : std::string();
+
+    char out[48];
+    if (maxParts <= 3 || v3 == 0)
+        std::snprintf(out, sizeof(out), "%u.%u.%u", v0, v1, v2);
+    else
+        std::snprintf(out, sizeof(out), "%u.%u.%u.%u", v0, v1, v2, v3);
+    return std::string(out);
+}
+
+std::string QueryFirstDllVersion(const std::filesystem::path& primary, const std::filesystem::path& secondary,
+                                 const char* fallback, int maxParts = 4)
+{
+    std::error_code ec;
+    if (std::filesystem::exists(primary, ec))
+        return QueryDllVersionStr(primary, fallback, maxParts);
+    if (std::filesystem::exists(secondary, ec))
+        return QueryDllVersionStr(secondary, fallback, maxParts);
+    return fallback ? std::string(fallback) : std::string();
+}
+
 struct DiskAvailabilityCache
 {
     bool scanned = false;
@@ -91,6 +140,15 @@ struct DiskAvailabilityCache
     std::string neuralHubBuildVer;
     bool openSrUsable = false;
     std::string openSrReason;
+    // Cached real DLL versions (VS_FIXEDFILEINFO) read once per scan
+    std::string xefgRootVer = "1.3.1.78";
+    std::string fsrFgVer = "4.0.2";
+    std::string dlssEnablerVer = "4.10.0.33";
+    std::string openFgVer = "0.1.1";
+    std::string fakeMichauXefgVer = "1.3.4.95";
+    std::string xemfgXefgVer = "1.3.4.95";
+    std::string helixSrFgVer = "3.2.0";
+    std::string dlssgVer = "310.9.16";
 };
 DiskAvailabilityCache g_diskCache {};
 std::unordered_map<ImGuiID, float> g_nrPendingSliders;
@@ -105,6 +163,7 @@ void RefreshDiskAvailabilityCache()
     std::error_code ec;
     const auto dllDir = Util::DllPath().parent_path();
     const auto optiDir = dllDir / L"OptiScaler";
+    const auto customDir = optiDir / L"custom";
 
     static constexpr const wchar_t* kSrSubdirs[4] = { L"", L"FSR4_Community_4.1.1B", L"HelixSR", L"wronggpu" };
     for (int i = 1; i < 4; ++i)
@@ -115,6 +174,23 @@ void RefreshDiskAvailabilityCache()
     }
 
     g_diskCache.openFgDll = std::filesystem::exists(dllDir / L"OpenFgRuntime.dll", ec);
+
+    // Dynamic DLL version probes (zero per-frame syscalls)
+    g_diskCache.xefgRootVer =
+        QueryFirstDllVersion(optiDir / L"libxess_fg.dll", dllDir / L"libxess_fg.dll", "1.3.1.78", 4);
+    g_diskCache.fsrFgVer = QueryFirstDllVersion(optiDir / L"amd_fidelityfx_framegeneration_dx12.dll",
+                                                dllDir / L"amd_fidelityfx_framegeneration_dx12.dll", "4.0.2", 3);
+    g_diskCache.dlssEnablerVer = QueryFirstDllVersion(optiDir / L"dlss-enabler-headless.dll",
+                                                      dllDir / L"dlss-enabler-headless.dll", "4.10.0.33", 4);
+    g_diskCache.openFgVer = QueryDllVersionStr(dllDir / L"OpenFgRuntime.dll", "0.1.1", 3);
+    g_diskCache.fakeMichauXefgVer =
+        QueryDllVersionStr(customDir / L"DLSSG-XeFG" / L"dlssg" / L"libxess_fg.dll", "1.3.4.95", 4);
+    g_diskCache.xemfgXefgVer =
+        QueryDllVersionStr(customDir / L"XeMFG XMX" / L"dlssg" / L"libxess_fg.dll", "1.3.4.95", 4);
+    g_diskCache.helixSrFgVer =
+        QueryDllVersionStr(customDir / L"HelixSR-FG" / L"dlssg" / L"nvngx_dlssg.dll", "3.2.0", 3);
+    g_diskCache.dlssgVer =
+        QueryFirstDllVersion(optiDir / L"nvngx_dlssg.dll", dllDir / L"nvngx_dlssg.dll", "310.9.16", 3);
 
     static constexpr const wchar_t* kNrFiles[3] = { L"LmxxfNrRuntime.dll", L"MochizukiNrRuntime.dll",
                                                     L"dlssnr_amd_pass1.dll" };
@@ -2510,69 +2586,89 @@ void RenderTabFrameGen(const PunkHud::TelemetryFrame& tel, double nowMs)
                       !item.disabled };
     }
 
-    if (PunkWidgets::RichComboRow("Entrada FG (origen)", &curInIdx, inRich.data(), 7, 310.0f, false,
-                                  "Fuente de datos (vectores de movimiento, profundidad y HUD) que intercepta OptiScaler.",
-                                  true, true))
-    {
-        const auto& picked = kInputItems[curInIdx];
-        if (picked.val != FGInput::NoFG && cfg->ForceXeLL.value_or_default())
-            cfg->ForceXeLL = false;
-        cfg->FGInput = picked.val;
-        if (picked.val == FGInput::NvngxFG)
-            cfg->FGOutput = FGOutput::NoFG;
-        MarkDirty(true);
-        PunkWidgets::ShowToast(std::string("Entrada FG → ") + picked.label + " · Reiniciar", true);
-    }
-
-    // --- 2. Salida FG (FGOutput: motor generador, omitido en NvngxFG) ---
+    // --- 1 & 2. Pipeline horizontal: Entrada FG → Salida FG ---
     const bool usesNvngxInput = (cfg->FGInput.value_or_default() == FGInput::NvngxFG);
 
-    if (!usesNvngxInput)
-    {
-        struct FgOutputItem
-        {
-            FGOutput val;
-            const char* label;
-            const char* badge;
-            const char* tip;
-            bool disabled;
-            const char* reason;
-        };
-        const std::array<FgOutputItem, 6> kOutputItems = {{
-            { FGOutput::NoFG, "Ninguno (Apagado)", nullptr,
-              "No genera fotogramas intermedios (salvo passthrough nativo XeFG).", false, "" },
-            { FGOutput::FSRFG, "FSR 3 / 4 FG 4.0.2 (2×)", "2×",
-              "Generador de cuadros AMD FidelityFX 4.0.2 (2×) con buena calidad de bordes y bajo coste.",
-              isOpenGL, "No soportado en OpenGL" },
-            { FGOutput::XeFG, "Intel XeFG 1.3.1.78 (hasta 8×)", "Hasta 8×",
-              "Generador Intel XeSS Frame Generation (libxess_fg 1.3.1.78 + XeFGUnlock/XeFGPacing) desbloqueado hasta 8× en DX12.",
-              isOpenGL, "No soportado en OpenGL" },
-            { FGOutput::DLSSG, "DLSSG (Reemplazos NVNGX)", "MFG",
-              "Enruta la salida hacia el proveedor Multi-Frame Gen seleccionado abajo.",
-              isOpenGL || isDx11, "Requiere DX12 o Vulkan" },
-            { FGOutput::Reprojection, "Reprojection FG (WIP · 2×)", "2×",
-              "Interpolación por reproyección rápida de baja latencia (2×).",
-              !isDx12, "Requiere DX12 + DLSSG Streamline" },
-            { FGOutput::OpenFG, "OpenFG 0.1.1 (hasta 6×)", "Hasta 6×",
-              "Reimplementación abierta de DLSS Frame Generation sobre AMD RDNA 4 (hasta 6× con pacer propio, EvenSpacing y EarlyStart).",
-              isOpenGL || isDx11, "Requiere DX12 o Vulkan" },
-        }};
+    const std::string fsrFgOutLabel = "FSR 3 / 4 FG " + g_diskCache.fsrFgVer + " (2×)";
+    const std::string fsrFgOutTip =
+        "Generador de cuadros AMD FidelityFX " + g_diskCache.fsrFgVer + " (2×) con buena calidad de bordes y bajo coste.";
+    const std::string xefgOutLabel = "Intel XeFG " + g_diskCache.xefgRootVer + " (hasta 8×)";
+    const std::string xefgOutTip = "Generador Intel XeSS Frame Generation (libxess_fg " + g_diskCache.xefgRootVer +
+                                   " + XeFGUnlock/XeFGPacing) desbloqueado hasta 8× en DX12.";
+    const std::string openFgOutLabel = "OpenFG " + g_diskCache.openFgVer + " (hasta 6×)";
 
-        const auto cfgOut = cfg->FGOutput.value_or_default();
-        int curOutIdx = 0;
-        std::array<PunkWidgets::RichComboItem, 6> outRich {};
-        for (int i = 0; i < static_cast<int>(kOutputItems.size()); ++i)
+    struct FgOutputItem
+    {
+        FGOutput val;
+        const char* label;
+        const char* badge;
+        const char* tip;
+        bool disabled;
+        const char* reason;
+    };
+    const std::array<FgOutputItem, 6> kOutputItems = {{
+        { FGOutput::NoFG, "Ninguno (Apagado)", nullptr,
+          "No genera fotogramas intermedios (salvo passthrough nativo XeFG).", false, "" },
+        { FGOutput::FSRFG, fsrFgOutLabel.c_str(), "2×", fsrFgOutTip.c_str(), isOpenGL, "No soportado en OpenGL" },
+        { FGOutput::XeFG, xefgOutLabel.c_str(), "Hasta 8×", xefgOutTip.c_str(), isOpenGL, "No soportado en OpenGL" },
+        { FGOutput::DLSSG, "DLSSG (Reemplazos NVNGX)", "MFG",
+          "Enruta la salida hacia el proveedor Multi-Frame Gen seleccionado abajo.", isOpenGL || isDx11,
+          "Requiere DX12 o Vulkan" },
+        { FGOutput::Reprojection, "Reprojection FG (WIP · 2×)", "2×",
+          "Interpolación por reproyección rápida de baja latencia (2×).", !isDx12,
+          "Requiere DX12 + DLSSG Streamline" },
+        { FGOutput::OpenFG, openFgOutLabel.c_str(), "Hasta 6×",
+          "Reimplementación abierta de DLSS Frame Generation sobre AMD RDNA 4 (hasta 6× con pacer propio, EvenSpacing y EarlyStart).",
+          isOpenGL || isDx11, "Requiere DX12 o Vulkan" },
+    }};
+
+    const auto cfgOut = cfg->FGOutput.value_or_default();
+    int curOutIdx = 0;
+    std::array<PunkWidgets::RichComboItem, 6> outRich {};
+    for (int i = 0; i < static_cast<int>(kOutputItems.size()); ++i)
+    {
+        const auto& item = kOutputItems[i];
+        if (item.val == cfgOut)
+            curOutIdx = i;
+        outRich[i] = { item.label, item.disabled ? "No disp." : item.badge,
+                       item.disabled ? item.reason : item.tip, !item.disabled };
+    }
+
+    if (ImGui::BeginTable("##FgPipelineRow", 2, ImGuiTableFlags_SizingStretchSame))
+    {
+        ImGui::TableNextRow();
+        ImGui::TableSetColumnIndex(0);
+        ImGui::PushStyleColor(ImGuiCol_Text, pal.textSec);
+        ImGui::TextUnformatted("Entrada FG (origen)");
+        ImGui::PopStyleColor();
+        if (PunkWidgets::RichComboInline("##FgInputCombo", &curInIdx, inRich.data(), 7, -1.0f, false,
+                                         "Fuente de datos (vectores de movimiento, profundidad y HUD) que intercepta OptiScaler.",
+                                         false))
         {
-            const auto& item = kOutputItems[i];
-            if (item.val == cfgOut)
-                curOutIdx = i;
-            outRich[i] = { item.label, item.disabled ? "No disp." : item.badge,
-                           item.disabled ? item.reason : item.tip, !item.disabled };
+            const auto& picked = kInputItems[curInIdx];
+            if (picked.val != FGInput::NoFG && cfg->ForceXeLL.value_or_default())
+                cfg->ForceXeLL = false;
+            cfg->FGInput = picked.val;
+            if (picked.val == FGInput::NvngxFG)
+                cfg->FGOutput = FGOutput::NoFG;
+            MarkDirty(true);
+            PunkWidgets::ShowToast(std::string("Entrada FG → ") + picked.label + " · Reiniciar", true);
         }
 
-        if (PunkWidgets::RichComboRow("Salida FG (motor)", &curOutIdx, outRich.data(), 6, 310.0f, false,
-                                      "Motor que genera los fotogramas interpolados a partir de la Entrada FG elegida.",
-                                      true, true))
+        ImGui::TableSetColumnIndex(1);
+        ImGui::PushStyleColor(ImGuiCol_Text, pal.textSec);
+        ImGui::TextUnformatted("Salida FG (motor)");
+        ImGui::PopStyleColor();
+        if (usesNvngxInput)
+        {
+            ImGui::AlignTextToFramePadding();
+            ImGui::PushStyleColor(ImGuiCol_Text, pal.textMut);
+            ImGui::TextUnformatted("Directo al reemplazo NVNGX");
+            ImGui::PopStyleColor();
+        }
+        else if (PunkWidgets::RichComboInline("##FgOutputCombo", &curOutIdx, outRich.data(), 6, -1.0f, false,
+                                              "Motor que genera los fotogramas interpolados a partir de la Entrada FG elegida.",
+                                              false))
         {
             const auto& picked = kOutputItems[curOutIdx];
             cfg->FGOutput = picked.val;
@@ -2585,12 +2681,14 @@ void RenderTabFrameGen(const PunkHud::TelemetryFrame& tel, double nowMs)
             PunkWidgets::ShowToast(std::string("Salida FG → ") + picked.label + " · Reiniciar", true);
         }
 
-        if (cfgIn == FGInput::XeFG && cfg->FGOutput.value_or_default() == FGOutput::XeFG)
-        {
-            ImGui::PushStyleColor(ImGuiCol_Text, pal.statusOk);
-            ImGui::TextUnformatted("Passthrough Intel XeFG: usa el XeFG nativo del juego con control de multiplicador.");
-            ImGui::PopStyleColor();
-        }
+        ImGui::EndTable();
+    }
+
+    if (!usesNvngxInput && cfgIn == FGInput::XeFG && cfg->FGOutput.value_or_default() == FGOutput::XeFG)
+    {
+        ImGui::PushStyleColor(ImGuiCol_Text, pal.statusOk);
+        ImGui::TextUnformatted("Passthrough Intel XeFG: usa el XeFG nativo del juego con control de multiplicador.");
+        ImGui::PopStyleColor();
     }
 
     // --- 3. Proveedor Multi-Frame Gen / Reemplazo NVNGX (RichComboRow con descripción con delay) ---
@@ -2642,14 +2740,15 @@ void RenderTabFrameGen(const PunkHud::TelemetryFrame& tel, double nowMs)
 
         // --- 3 proveedores principales primero ---
         nvxEntries.push_back({
-            "DLSSG-XeFG — FakeMichau B16 (XeFG 1.3.4.95)",
+            "DLSSG-XeFG — FakeMichau B16 (XeFG " + g_diskCache.fakeMichauXefgVer + ")",
             "Ref · Hasta 6×",
-            "Referencia principal: traductor DLSS-G Streamline → Intel XeFG (FakeMichau Build 16 · libxess_fg 1.3.4.95 · WMMA/XMX, 2× a 6×).",
+            "Referencia principal: traductor DLSS-G Streamline → Intel XeFG (FakeMichau Build 16 · libxess_fg " +
+                g_diskCache.fakeMichauXefgVer + " · WMMA/XMX, 2× a 6×).",
             FGNvngxReplacement::Custom, "DLSSG-XeFG", isCustomInstalled("DLSSG-XeFG"),
             "No instalado en OptiScaler\\custom\\DLSSG-XeFG\\"
         });
         nvxEntries.push_back({
-            "OpenFG 0.1.1 — Nvngx DLSS-FG",
+            "OpenFG " + g_diskCache.openFgVer + " — Nvngx DLSS-FG",
             "Hasta 6× · Preset C/A",
             "Reimplementación abierta de DLSS Frame Generation sobre AMD RDNA 4 (hasta 6× con pacer propio y Preset C Lite).",
             FGNvngxReplacement::OpenFG, "", g_diskCache.openFgDll && !isVulkanSwap,
@@ -2662,10 +2761,10 @@ void RenderTabFrameGen(const PunkHud::TelemetryFrame& tel, double nowMs)
             primaryGpu.vendorId == VendorId::Nvidia ? "DLSS-G Real" : ("DLSS-G Real / NeuralHub " + nhVerStr),
             primaryGpu.vendorId == VendorId::Nvidia ? "Nativo" : (nhIs090 ? "Hasta 6× · DMFG" : "Hasta 4×"),
             primaryGpu.vendorId == VendorId::Nvidia
-                ? "Pasa las llamadas directamente a nvngx_dlssg.dll nativo de NVIDIA 310.9.16 (RTX 40/50)."
+                ? ("Pasa las llamadas directamente a nvngx_dlssg.dll nativo de NVIDIA " + g_diskCache.dlssgVer + " (RTX 40/50).")
                 : (nhIs090
-                       ? ("Ejecuta nvngx_dlssg.dll nativo mediante NeuralHub " + nhVerStr + " en AMD RDNA 3+ (100% D3D12, Preset C Lite, hasta 6× y DMFG; convive con danielblnc/Mochizuki/lmxxf NR).")
-                       : ("Ejecuta nvngx_dlssg.dll nativo mediante NeuralHub " + nhVerStr + " en AMD RDNA 3+ (host D3D12).")),
+                       ? ("Ejecuta nvngx_dlssg.dll nativo (" + g_diskCache.dlssgVer + ") mediante NeuralHub " + nhVerStr + " en AMD RDNA 3+ (100% D3D12, Preset C Lite, hasta 6× y DMFG; convive con danielblnc/Mochizuki/lmxxf NR).")
+                       : ("Ejecuta nvngx_dlssg.dll nativo (" + g_diskCache.dlssgVer + ") mediante NeuralHub " + nhVerStr + " en AMD RDNA 3+ (host D3D12).")),
             FGNvngxReplacement::None, "", canUseRealDlssg,
             (neuralHubOnDisk && !neuralHubGpuOk)
                 ? "No disponible: NeuralHub DLSS-FG requiere GPU AMD RDNA 3+ (RX 7000/9000)"
@@ -2676,9 +2775,9 @@ void RenderTabFrameGen(const PunkHud::TelemetryFrame& tel, double nowMs)
         if (includeLegacyEntry(FGNvngxReplacement::Arturs, ""))
         {
             nvxEntries.push_back({
-                "DLSS Enabler 4.10.0.33 — FSR 3 MFG",
+                "DLSS Enabler " + g_diskCache.dlssEnablerVer + " — FSR 3 MFG",
                 "Hasta 6×",
-                "Emulador completo DLSS-G basado en FSR 3 (4.10.0.33) con soporte Multi-Frame Gen hasta 6× y Ghostbuster.",
+                "Emulador completo DLSS-G basado en FSR 3 (" + g_diskCache.dlssEnablerVer + ") con soporte Multi-Frame Gen hasta 6× y Ghostbuster.",
                 FGNvngxReplacement::Arturs, "", state.artursFgFileAvailable,
                 "No instalado: falta dlss-enabler-headless.dll en OptiScaler\\"
             });
@@ -2686,9 +2785,9 @@ void RenderTabFrameGen(const PunkHud::TelemetryFrame& tel, double nowMs)
         if (includeLegacyEntry(FGNvngxReplacement::FFX, ""))
         {
             nvxEntries.push_back({
-                "FSR 3 / 4 FG 4.0.2 — Nvngx FFX",
+                "FSR 3 / 4 FG " + g_diskCache.fsrFgVer + " — Nvngx FFX",
                 "2×",
-                "Sustituye nvngx_dlssg.dll directamente por el runtime oficial AMD FidelityFX Frame Generation 4.0.2 (2× fijo).",
+                "Sustituye nvngx_dlssg.dll directamente por el runtime oficial AMD FidelityFX Frame Generation " + g_diskCache.fsrFgVer + " (2× fijo).",
                 FGNvngxReplacement::FFX, "", ffxFgReady,
                 isVulkanSwap ? "No soportado en Vulkan" : "No instalado: falta amd_fidelityfx_framegeneration_dx12.dll"
             });
@@ -2726,9 +2825,9 @@ void RenderTabFrameGen(const PunkHud::TelemetryFrame& tel, double nowMs)
         if (includeLegacyEntry(FGNvngxReplacement::Custom, "HelixSR-FG"))
         {
             nvxEntries.push_back({
-                "HelixSR-FG 3.2.0",
+                "HelixSR-FG " + g_diskCache.helixSrFgVer,
                 "6× · DMFG",
-                "Generador de fotogramas HelixSR 3.2.0 (hasta 6× + Dynamic MFG, LatencyPacing y bajo ghosting).",
+                "Generador de fotogramas HelixSR " + g_diskCache.helixSrFgVer + " (hasta 6× + Dynamic MFG, LatencyPacing y bajo ghosting).",
                 FGNvngxReplacement::Custom, "HelixSR-FG", isCustomInstalled("HelixSR-FG"),
                 "No instalado en OptiScaler\\custom\\HelixSR-FG\\"
             });
@@ -2736,9 +2835,9 @@ void RenderTabFrameGen(const PunkHud::TelemetryFrame& tel, double nowMs)
         if (includeLegacyEntry(FGNvngxReplacement::Custom, "XeMFG XMX"))
         {
             nvxEntries.push_back({
-                "XeMFG XMX — realdody B10 (XeFG 1.3.4.95)",
+                "XeMFG XMX — realdody B10 (XeFG " + g_diskCache.xemfgXefgVer + ")",
                 "Hasta 6×",
-                "Fork legado de realdody (Build 10, libxess_fg 1.3.4.95) adaptado a Streamline/NVNGX (2×–6×). En AMD RDNA 4 se recomienda FakeMichau.",
+                "Fork legado de realdody (Build 10, libxess_fg " + g_diskCache.xemfgXefgVer + ") adaptado a Streamline/NVNGX (2×–6×). En AMD RDNA 4 se recomienda FakeMichau.",
                 FGNvngxReplacement::Custom, "XeMFG XMX", isCustomInstalled("XeMFG XMX"),
                 "No instalado en OptiScaler\\custom\\XeMFG XMX\\"
             });
@@ -5133,10 +5232,10 @@ void RenderTabSistema(bool hasBgBlur)
 
     PunkWidgets::PushDimIfCleanView();
 
-    // --- Tema (3 espacios aprobados: Grafito Claro / Naranja #F97316 / Personalizado) ---
+    // --- Tema (3 espacios: Grafito oscuro / Naranja #F97316 / Personalizado) ---
     PunkWidgets::SectionHeader("Tema y acento");
 
-    static constexpr const char* kThemeSlots[] = { "Grafito (Claro)", "Naranja (#F97316)", "Personalizado" };
+    static constexpr const char* kThemeSlots[] = { "Grafito oscuro", "Naranja (#F97316)", "Personalizado" };
     int slot = std::clamp(cfg->PunkThemeSlot.value_or_default(), 0, 2);
     if (PunkWidgets::Segmented("##ThemeSlot", &slot, kThemeSlots, 3))
     {
