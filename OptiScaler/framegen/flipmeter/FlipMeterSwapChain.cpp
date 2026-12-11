@@ -685,10 +685,10 @@ HRESULT FlipMeterSwapChain::PresentFrames(UINT syncInterval, UINT flags,
 
     _lastGamePresentQpc = now;
 
-    UpdateMetering();
-
     if (RealBufferCount() > _realBufferCount)
         GrowRealBuffers();
+
+    UpdateMetering();
 
     UINT generated = std::min(_pendingGenerated.exchange(0), (UINT) _generated[CurrentSet()].size());
     bool showReal = _pendingShowReal.exchange(true);
@@ -1576,7 +1576,15 @@ void FlipMeterSwapChain::GrowRealBuffers()
 
     const UINT count = RealBufferCount();
 
+    LOG_INFO("Growing real swapchain buffers {} -> {}", _realBufferCount, count);
+
     WaitForGpu();
+
+    if (_metering)
+    {
+        ApplyConfig(false);
+        _meteringDirty = true;
+    }
 
     auto result = _real->ResizeBuffers(count, desc.Width, desc.Height, desc.Format, desc.Flags);
 

@@ -117,8 +117,11 @@ bool FlipMeterFG_Dx12::CreateProxy(IDXGIFactory* factory, ID3D12CommandQueue* cm
         return false;
 
     IDXGISwapChain* real = nullptr;
-    auto result = createReal(realFactory, presentQueue.Get(),
-                             std::max(gameBufferCount, FlipMeterSwapChain::MinRealBuffers), &real);
+    const UINT minRealBuffers = std::max(gameBufferCount, FlipMeterSwapChain::MinRealBuffers);
+    const UINT initialRealBuffers = std::max(minRealBuffers, 8u);
+    auto result = createReal(realFactory, presentQueue.Get(), initialRealBuffers, &real);
+    if ((FAILED(result) || real == nullptr) && initialRealBuffers > minRealBuffers)
+        result = createReal(realFactory, presentQueue.Get(), minRealBuffers, &real);
 
     if (FAILED(result) || real == nullptr)
     {
@@ -962,7 +965,11 @@ bool FlipMeterFG_Dx12::SetResource(Dx12Resource* inputResource)
     fResource->height = inputResource->height;
     fResource->cmdList = inputResource->cmdList;
 
-    if (_device != nullptr)
+    const bool willFlip = State::Instance().activeFgInput == FGInput::Upscaler &&
+                          Config::Instance()->FGResourceFlip.value_or_default() &&
+                          (type == FG_ResourceType::Velocity || type == FG_ResourceType::Depth);
+
+    if (willFlip && _device != nullptr)
         FlipResource(fResource);
 
     if (type == FG_ResourceType::UIColor)
