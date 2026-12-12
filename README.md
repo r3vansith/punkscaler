@@ -7,7 +7,8 @@
 A custom fork of [`OpenNR-OptiScaler`](https://github.com/MatheusFerreiraS/OpenNR-OptiScaler) / [`OptiScaler`](https://github.com/optiscaler/OptiScaler) tailored for **AMD RDNA 4** GPUs, featuring a native **DX12 AMD Flip Meter Swapchain** implementation, **OpenRR FP8** stability tuning, **safe DX12 FSR 4 Hot-Swap**, **Dynamic MFG**, and a clean tonal Graphite ImGui interface.
 
 > **License:** GPL-3.0 (see [`LICENSE`](LICENSE)).  
-> **Redistribution policy:** This repository contains **source code only**. Proprietary vendor DLLs (`nvngx_dlss*.dll`, `libxess*.dll`, `amd_fidelityfx_*.dll`, etc.) are not included.
+> **Redistribution policy:** This repository contains **source code only**. Proprietary vendor DLLs (`nvngx_dlss*.dll`, `libxess*.dll`, `amd_fidelityfx_*.dll`, etc.) are not included.  
+> **Mirrors:** [GitHub (`r3vansith/punkscaler`)](https://github.com/r3vansith/punkscaler) · [git.gtahub.st (`r3vansith/punkscaler`)](https://git.gtahub.st/r3vansith/punkscaler) · See [**`CHANGELOG.md`**](CHANGELOG.md) for release history.
 
 ![PUNKSCALER Overlay UI (AMD Flip Meter + OpenRR)](images/punkscaler-ui.png)
 
@@ -28,8 +29,9 @@ A custom fork of [`OpenNR-OptiScaler`](https://github.com/MatheusFerreiraS/OpenN
 - Honest Frame Generation version labels matching loaded payloads (`DLSSG-XeFG`, `OpenFG`, `HelixSR-FG`, `FSR-FG`).
 - Built-in 30s / 60s / 120s CSV frametime benchmark logger.
 
-### 4. Tonal Graphite UI & Telemetry
-- Custom dark tonal Graphite ImGui theme (`punk_menu.cpp`) with IBM Plex typography, horizontal Frame Generation pipeline header with master FG toggle, unified upscaler/sharpening/VSync/latency layout, and live ADL2 TBP power telemetry on AMD GPUs.
+### 4. Tonal Graphite UI & Hardware Telemetry HUD
+- Custom dark tonal Graphite ImGui theme (`punk_menu.cpp`) with IBM Plex Sans & IBM Plex Mono typography, horizontal Frame Generation pipeline header with master FG toggle, and unified upscaler/sharpening/VSync/latency layout.
+- Configurable corner telemetry HUD (`punk_hud.cpp`, *Minimal* / *Compact* / *Full* densities with 1px frametime sparkline) displaying native **GPU & CPU model names**, **usage %**, **Edge/Hotspot temperatures**, **VRAM**, **ADL2/ADLX TBP power**, and **system RAM (`used / total GB`, `%`)**.
 
 ---
 
