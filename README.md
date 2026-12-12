@@ -8,7 +8,7 @@ A custom fork of [`OpenNR-OptiScaler`](https://github.com/MatheusFerreiraS/OpenN
 
 > **License:** GPL-3.0 (see [`LICENSE`](LICENSE)).  
 > **Redistribution policy:** This repository contains **source code only**. Proprietary vendor DLLs (`nvngx_dlss*.dll`, `libxess*.dll`, `amd_fidelityfx_*.dll`, etc.) are not included.  
-> **Mirrors:** [GitHub (`r3vansith/punkscaler`)](https://github.com/r3vansith/punkscaler) · [git.gtahub.st (`r3vansith/punkscaler`)](https://git.gtahub.st/r3vansith/punkscaler) · See [**`CHANGELOG.md`**](CHANGELOG.md) for release history.
+> **Mirrors:** [GitHub (`r3vansith/punkscaler`)](https://github.com/r3vansith/punkscaler) · [git.gtahub.st (`r3vansith/punkscaler`)](https://git.gtahub.st/r3vansith/punkscaler) · See [**`docs/PUNKSCALER-CHANGELOG.md`**](docs/PUNKSCALER-CHANGELOG.md) for release history.
 
 ![PUNKSCALER Overlay UI (AMD Flip Meter + OpenRR)](images/punkscaler-ui.png)
 
